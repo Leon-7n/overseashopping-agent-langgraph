@@ -1,6 +1,6 @@
 # Globex · 跨境电商选购 Agent
 
-基于 **AgentScope 2.x + FastAPI + AG-UI + React** 的电商 Agent 工程。买家用自然语言描述需求，Agent 调用商品检索、品类知识和交易工具，页面实时渲染回答、商品卡和确认单；个人 Skill 与长期偏好可以直接在页面编写和保存。
+基于 **LangGraph + LangChain + FastAPI + AG-UI + React** 的电商 Agent 工程。买家用自然语言描述需求，Agent 调用商品检索、品类知识和交易工具，页面实时渲染回答、商品卡和确认单；个人 Skill 与长期偏好可以直接在页面编写和保存。
 
 这是带持久化、运行恢复、观测和评测机制的课程实战工程。商品来自版本化样例目录，订单是本地业务账本，尚未接入真实电商供给、支付或物流。正式质量与收益验收仍有未通过项；启动成功或单测通过不能替代效果验收。下文依次介绍启动、页面能力、技术架构、数据保存及验证方式。
 
@@ -166,11 +166,11 @@ flowchart TD
 ```
 
 - **前端与传输**：React 18、TypeScript、Vite；官方 `@ag-ui/client/core 0.0.59` 对接后端 `ag-ui-protocol 0.1.22`。组件消费结构化商品和确认数据，不从模型 Markdown 猜测价格、库存或订单状态。
-- **Agent 编排**：AgentScope 2.x，MainAgent 持有业务工具直接完成简单任务；需要并行、上下文隔离或长链时通过 `task_dispatch` 调用 SearchAgent/TradeAgent。子 Agent 与主 Agent 复用业务工具装配。
+- **Agent 编排**：基于 [LangGraphAgent](app/infrastructure/langgraph_agent.py)（`StateGraph` + `MemorySaver` + `interrupt`/`Command`）与 [模型/工具契约层](app/infrastructure/agent_types.py)（`BaseChatModel` + `StructuredTool`），MainAgent 持有业务工具直接完成简单任务；需要并行、上下文隔离或长链时通过 `task_dispatch` 调用 SearchAgent/TradeAgent。子 Agent 与主 Agent 复用业务工具装配。
 - **业务分层**：DDD 洋葱架构。领域层定义实体和端口，应用层负责用例、工具与编排，基础设施层实现数据库、模型和检索适配，FastAPI 位于最外侧；`composition.py` 统一装配 API 与 worker。
-- **检索与知识**：版本化 JSONL 商品目录装入内存仓储；embedding → Qdrant → HTTP reranker，两级降级到向量排序或关键词。精确商品/SKU ID 可直接查权威目录；预算等硬约束由代码过滤。品类知识使用 Markdown + AgentScope KnowledgeBase。BM25/RRF Hybrid 已实现，默认关闭，尚未证明收益。
-- **上下文与记忆**：偏好经模型提炼后与向量原子持久化，通过 AgentScope 2.x MiddlewareBase 在每轮语义召回并注入独立 hint；个人 Skill 常驻元数据，正文按需加载。工具完整证据与模型决策投影分离，支持证据回查、清理和压缩；预算不足时规则回复收口。Prompt 与工具合同版本绑定会话。
-- **模型配置与计数**：[ModelRegistry](app/infrastructure/model_registry.py) 统一读取内置目录和买家配置；会话选择、每轮执行快照、窗口及思考参数持久化。AgentScope 的 `count_tokens` 接口委托 [计数适配层](app/infrastructure/model_counting.py)，页面圆环与容量检查共用模型身份和计数口径；回退模型独立核验容量并记录消耗。
+- **检索与知识**：版本化 JSONL 商品目录装入内存仓储；embedding → Qdrant → HTTP reranker，两级降级到向量排序或关键词。精确商品/SKU ID 可直接查权威目录；预算等硬约束由代码过滤。品类知识使用 Markdown + 基于 `AsyncQdrantClient` 的 [RAG 原语层](app/infrastructure/rag/components.py)（`KnowledgeBase`）。BM25/RRF Hybrid 已实现，默认关闭，尚未证明收益。
+- **上下文与记忆**：偏好经模型提炼后与向量原子持久化，通过洋葱中间件在每轮语义召回并注入独立 hint；个人 Skill 常驻元数据，正文按需加载。工具完整证据与模型决策投影分离，支持证据回查、清理和压缩；预算不足时规则回复收口。Prompt 与工具合同版本绑定会话。
+- **模型配置与计数**：[ModelRegistry](app/infrastructure/model_registry.py) 统一读取内置目录和买家配置；会话选择、每轮执行快照、窗口及思考参数持久化。模型 `count_tokens` 接口委托 [计数适配层](app/infrastructure/model_counting.py)（默认 `langgraph_estimate`），页面圆环与容量检查共用模型身份和计数口径；回退模型独立核验容量并记录消耗。
 - **交易与可靠性**：确认、幂等操作、订单与库存由 SQLite 事务提交；会话 lease/fencing/CAS 防并发旧写。队列具备 pending 回收、死信与归档。网关并发、重试、熔断和 Harness 约束工具及模型执行。
 - **观测与评测**：OTel/OTLP 关联 API、Agent、模型、工具，队列路径传播 Trace 上下文；Langfuse 可接收追踪与评分。独立 dev/release 数据、运行清单和门禁保留真实失败，不用单测通过代替效果达标。
 
@@ -180,7 +180,7 @@ flowchart TD
 
 点击发送按钮附近的模型名称，可搜索并选择已配置模型，调整本次上下文上限和思考设置；“模型管理”提供默认/自定义列表、显示开关以及分档窗口滑杆。主行是展示名称（如`Qwen3.8-Max`），副行`API · qwen3.8-max`才是发送给模型服务的实际名称。同一端点、凭据、协议及API型号只显示一个条目；不同网关或凭据不会误合并。目录隐藏保留原配置及历史快照，不改绑既有会话。要让后续新会话采用当前选择，单独点击“设为新会话默认”；已有会话保持原选择。
 
-模型配置位于 [configs/models.yaml](configs/models.yaml)，首次沿用 `.env` 的当前模型、窗口和回退配置。“默认”页也列出当前网关尚未接入的Qwen3.8 Max/Flash、Qwen3.7 Plus/Flash参考预设：官方文档在2026-10-08核对为1M窗口，来源和日期随预设保存。待连接条目不能选用；管理员点击“连接”后，用现有网关验证，成功才保存并开放选择，失败保留重试入口。已经接入的同型号不会再显示一份待连接预设。添加入口仍支持自己的服务；重复提交相同运行配置复用既有模型，不重复创建。页面配置保存到 SQLite，不把选择写回 `.env`。模型档案只追加修订，运行使用冻结版本：生成中保存的选择在下一轮生效，等待 AgentScope ASK 审批时继续使用原模型与参数。刷新读取同一会话的配置；切到更小窗口会先检查已有上下文，不能安全容纳时提示先整理或改用更大窗口，原选择和历史保留。
+模型配置位于 [configs/models.yaml](configs/models.yaml)，首次沿用 `.env` 的当前模型、窗口和回退配置。“默认”页也列出当前网关尚未接入的Qwen3.8 Max/Flash、Qwen3.7 Plus/Flash参考预设：官方文档在2026-10-08核对为1M窗口，来源和日期随预设保存。待连接条目不能选用；管理员点击“连接”后，用现有网关验证，成功才保存并开放选择，失败保留重试入口。已经接入的同型号不会再显示一份待连接预设。添加入口仍支持自己的服务；重复提交相同运行配置复用既有模型，不重复创建。页面配置保存到 SQLite，不把选择写回 `.env`。模型档案只追加修订，运行使用冻结版本：生成中保存的选择在下一轮生效，等待工具 HITL 审批（`ASK`）时继续使用原模型与参数。刷新读取同一会话的配置；切到更小窗口会先检查已有上下文，不能安全容纳时提示先整理或改用更大窗口，原选择和历史保留。
 
 **模型支持上限与本次上限不同。** 例如模型声明支持128K，可在目录允许范围内选择64K/128K本地预算；64K不是向供应商申请另一种模型窗口。当前仅开放离散 `local_budget` 档位，不发送虚构的窗口参数，也不能用滑块突破供应商容量。更大窗口不会自动扩大 Harness 的48K工作目标。
 
@@ -193,7 +193,7 @@ flowchart TD
 
 网页只开放兼容协议，不接受任意脚本或请求模板。默认只允许本机演示连接管理；远端采用签名身份时，另配置 `MODEL_ADMIN_BUYERS`。私有网络模型需显式配置 `MODEL_ALLOWED_LOCAL_HOSTS`，远端地址要求 HTTPS，云元数据与链路本地地址始终拒绝。密钥在服务端加密保存，不进入浏览器存储、模型公开目录或执行事件。
 
-Token 计数仍通过 AgentScope：默认是 SDK 估算加同模型、同网关的保守校准，不能称为实际用量。计数适配层也支持经核验的本地 tokenizer + chat template，需要匹配模型、思考参数和文件哈希；仅可信部署配置可指定，页面自定义连接暂使用校准估算。依赖、模板或匹配条件不满足时明确退回估算，不按品牌猜 tokenizer，不在点击圆环时联网下载。实际 usage 由供应商调用结果单独记录，上一请求用量不等于已追加回答后的当前窗口占用。
+Token 计数通过 [计数适配层](app/infrastructure/model_counting.py) 统一处理：默认使用 `langgraph_estimate` 保守估算加同模型、同网关校准，不能称为实际用量。计数适配层也支持经核验的本地 tokenizer + chat template，需要匹配模型、思考参数和文件哈希；仅可信部署配置可指定，页面自定义连接暂使用校准估算。依赖、模板或匹配条件不满足时明确退回估算，不按品牌猜 tokenizer，不在点击圆环时联网下载。实际 usage 由供应商调用结果单独记录，上一请求用量不等于已追加回答后的当前窗口占用。
 
 回滚时可先在列表重新选择内置当前网关及原档位，再独立恢复新会话默认；正在进行的轮次仍完成原快照。不要删除数据库或主密钥来“重置”配置。若回退工程版本，先停止写入并保留整个数据目录和原主密钥；旧版本不会理解新增模型绑定，不应在未验证恢复路径时继续处理待审批交易。
 
