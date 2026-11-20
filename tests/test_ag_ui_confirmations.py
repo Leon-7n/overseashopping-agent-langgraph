@@ -89,9 +89,17 @@ async def test_agui_real_service_prepare_publishes_pending_card_without_creating
     assert (await env.store.get_inventory())["P1001-S1"] == 50
 
 
-async def test_fresh_session_invalidates_before_loading_and_clears_preference_marker():
-    orchestrator, _, sessions = make_orchestrator()
+async def test_fresh_session_invalidates_before_loading_and_reloads_preferences():
+    from app.domain.buyer.preference import BuyerPreference
+
+    orchestrator, agent, sessions = make_orchestrator()
+    orchestrator._preference_store = SimpleNamespace(
+        list_by_buyer=AsyncMock(return_value=[
+            BuyerPreference(buyer_id="buyer-test", kind="dislike", statement="不要塑料材质"),
+        ]),
+    )
     calls = []
+    seen_inputs = []
     sessions.invalidate = AsyncMock(side_effect=lambda _session: calls.append("invalidate"))
     original = sessions.get_or_create
 
@@ -99,13 +107,23 @@ async def test_fresh_session_invalidates_before_loading_and_clears_preference_ma
         calls.append("load")
         return await original(session_id)
 
+    orig_stream = agent.reply_stream
+
+    async def capture_stream(inputs, yield_final_msg=False):
+        seen_inputs.extend(inputs or [])
+        async for ev in orig_stream(inputs, yield_final_msg=yield_final_msg):
+            yield ev
+
     sessions.get_or_create = load
-    orchestrator._injected_preferences["session-test"] = "stale-marker"
+    agent.reply_stream = capture_stream
     body = RunAgentInput.model_validate(request_data())
     result = await orchestrator.handle_intent(parse_intent(body), fresh_session=True, use_semantic_cache=False)
     assert result.error is None
     assert calls[:2] == ["invalidate", "load"]
-    assert orchestrator._injected_preferences.get("session-test") != "stale-marker"
+    assert any(
+        getattr(m, "name", "") == "memory_hint" and "不要塑料材质" in (m.get_text_content() or "")
+        for m in seen_inputs
+    )
     assert sessions.persisted == 1
 
 

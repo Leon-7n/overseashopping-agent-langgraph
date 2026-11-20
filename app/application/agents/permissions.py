@@ -27,7 +27,8 @@ _AUTO_ALLOWED_TOOLS = (
 
 
 def allow_business_tools(agent: Agent) -> Agent:
-    """给 Agent 的权限上下文追加业务工具 allow 规则（幂等，兼容恢复的持久化状态）。"""
+    """给 Agent 的权限上下文启用白名单校验并追加已知业务工具 allow 规则（幂等，兼容恢复的持久化状态）。"""
+    agent.state.permission_context.enforce_allowlist = True
     allow_rules = agent.state.permission_context.allow_rules
     for tool_name in _AUTO_ALLOWED_TOOLS:
         rules = allow_rules.setdefault(tool_name, [])

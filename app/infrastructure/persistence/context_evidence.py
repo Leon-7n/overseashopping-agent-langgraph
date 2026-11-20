@@ -7,28 +7,53 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import threading
 import time
 import uuid
 from app.infrastructure.context import ShoppingContext
+
+_SCHEMA_LOCK = threading.Lock()
+_INITIALIZED_PATHS: set[Path] = set()
 
 
 class ContextEvidenceStore:
     def __init__(self, path: Path):
         self.path = path
 
+    def _ensure_schema(self) -> None:
+        resolved = self.path.resolve()
+        if resolved in _INITIALIZED_PATHS and resolved.is_file():
+            return
+        with _SCHEMA_LOCK:
+            if resolved in _INITIALIZED_PATHS and resolved.is_file():
+                return
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            db = sqlite3.connect(self.path, timeout=15)
+            try:
+                db.execute("PRAGMA busy_timeout=15000")
+                db.execute("PRAGMA journal_mode=WAL")
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    db.execute("CREATE TABLE IF NOT EXISTS context_evidence (ref TEXT PRIMARY KEY, buyer TEXT NOT NULL, session TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, sha256 TEXT NOT NULL, created REAL NOT NULL, fence INTEGER NOT NULL DEFAULT 0)")
+                    if "fence" not in {row[1] for row in db.execute("PRAGMA table_info(context_evidence)")}:
+                        db.execute("ALTER TABLE context_evidence ADD COLUMN fence INTEGER NOT NULL DEFAULT 0")
+                    db.execute("CREATE INDEX IF NOT EXISTS context_evidence_scope ON context_evidence(buyer,session,kind,created)")
+            finally:
+                db.close()
+            _INITIALIZED_PATHS.add(resolved)
+
     @contextmanager
-    def _connect(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+    def _connect(self, *, write: bool = False):
+        self._ensure_schema()
         db = sqlite3.connect(self.path, timeout=15)
         try:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA busy_timeout=15000")
-            with db:
-                db.execute("BEGIN IMMEDIATE")
-                db.execute("CREATE TABLE IF NOT EXISTS context_evidence (ref TEXT PRIMARY KEY, buyer TEXT NOT NULL, session TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, sha256 TEXT NOT NULL, created REAL NOT NULL, fence INTEGER NOT NULL DEFAULT 0)")
-                if "fence" not in {row[1] for row in db.execute("PRAGMA table_info(context_evidence)")}:
-                    db.execute("ALTER TABLE context_evidence ADD COLUMN fence INTEGER NOT NULL DEFAULT 0")
-                db.execute("CREATE INDEX IF NOT EXISTS context_evidence_scope ON context_evidence(buyer,session,kind,created)")
+            if write:
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    yield db
+            else:
                 yield db
         finally:
             db.close()
@@ -42,7 +67,7 @@ class ContextEvidenceStore:
         ctx = ShoppingContext.current()
         fence = getattr(ctx, "session_fence", 0) if ctx and ctx.buyer_id == buyer and ctx.shopping_session_id == session else 0
         def write():
-            with self._connect() as db:
+            with self._connect(write=True) as db:
                 db.execute("INSERT INTO context_evidence(ref,buyer,session,kind,payload,sha256,created,fence) VALUES(?,?,?,?,?,?,?,?)", (ref, buyer, session, kind, raw, digest, time.time(), fence))
             return ref
         return await asyncio.to_thread(write)

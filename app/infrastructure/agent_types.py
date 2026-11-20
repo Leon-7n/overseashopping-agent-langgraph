@@ -1078,6 +1078,7 @@ class PermissionDecision(BaseModel):
 class PermissionContext(BaseModel):
     model_config = ConfigDict(extra="allow")
 
+    enforce_allowlist: bool = False
     allow_rules: dict[str, list[PermissionRule]] = Field(default_factory=dict)
     deny_rules: dict[str, list[PermissionRule]] = Field(default_factory=dict)
     mode: str = "default"
@@ -1546,11 +1547,13 @@ class ReplyBudgetControlMiddleware(MiddlewareBase):
         next_handler: Callable[..., Any],
     ) -> Any:
         bucket = self._bucket(agent)
-        if self.token_budget > 0 and bucket["used"] >= self.token_budget and not bucket["hinted"]:
-            bucket["hinted"] = True
-            messages = list(input_kwargs.get("messages") or [])
-            messages.append(SystemMsg(name="system", content=self.hint_message))
-            input_kwargs = {**input_kwargs, "messages": messages}
+        if self.token_budget > 0 and bucket["used"] >= self.token_budget:
+            if not bucket["hinted"]:
+                bucket["hinted"] = True
+                messages = list(input_kwargs.get("messages") or [])
+                messages.append(UserMsg(name="budget_notice", content=self.hint_message))
+                input_kwargs = {**input_kwargs, "messages": messages}
+            input_kwargs = {**input_kwargs, "tool_choice": ToolChoice(mode="none")}
         response = await next_handler(**input_kwargs)
         if not isinstance(response, AsyncIterable):
             usage = getattr(response, "usage", None)
@@ -1561,14 +1564,19 @@ class ReplyBudgetControlMiddleware(MiddlewareBase):
 
         async def _counting_stream() -> AsyncGenerator[Any, None]:
             last = None
-            async for chunk in response:
-                last = chunk
-                yield chunk
-            if last is not None:
-                usage = getattr(last, "usage", None)
-                in_tok = _extract_usage_int(usage, "input_tokens") or 0
-                out_tok = _extract_usage_int(usage, "output_tokens") or 0
-                bucket["used"] += in_tok + out_tok
+            try:
+                async for chunk in response:
+                    last = chunk
+                    yield chunk
+                if last is not None:
+                    usage = getattr(last, "usage", None)
+                    in_tok = _extract_usage_int(usage, "input_tokens") or 0
+                    out_tok = _extract_usage_int(usage, "output_tokens") or 0
+                    bucket["used"] += in_tok + out_tok
+            finally:
+                if hasattr(response, "aclose"):
+                    with contextlib.suppress(Exception):
+                        await response.aclose()
 
         return _counting_stream()
 

@@ -65,13 +65,14 @@ class TradeAgentFactory:
         self._throttle_factory = throttle_factory
         self.bind_harness(SequencingTracker(), LoopDetector(repeat_threshold=settings.loop_repeat_threshold))
 
-    def bind_harness(self, sequencing, loop_detector) -> None:
+    def bind_harness(self, sequencing, loop_detector, drift_detector=None) -> None:
         """与搜索及主 Agent 共享顺序和循环状态；不改变原生权限审批。"""
-        self._sequencing, self._loop_detector = sequencing, loop_detector
+        self._sequencing, self._loop_detector, self._drift_detector = sequencing, loop_detector, drift_detector
 
     def _resilience(self) -> list:
         chain = [HarnessToolMiddleware(sequencing=self._sequencing,
-            loop_detector=self._loop_detector, bus=self._bus)] if self._settings.harness_enabled else []
+            loop_detector=self._loop_detector, bus=self._bus,
+            drift_detector=getattr(self, "_drift_detector", None))] if self._settings.harness_enabled else []
         return [*chain, ToolResilienceMiddleware(self._circuit_registry, self._bus)]
 
     def build_tools(self) -> list[FunctionTool]:

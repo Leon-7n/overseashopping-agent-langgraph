@@ -22,7 +22,7 @@
 from __future__ import annotations
 
 import json
-from collections import defaultdict
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -100,15 +100,67 @@ def check_schema(tool_name: str, tool_result: Any) -> AssertionOutcome:
 
 @dataclass
 class SequencingTracker:
-    """按会话记录已调用工具，做顺序断言。"""
-
-    _called: dict[str, list[str]] = field(default_factory=lambda: defaultdict(list))
+    max_sessions: int = 2048
+    _called: OrderedDict[str, list[str]] = field(default_factory=OrderedDict)
 
     def record(self, session_id: str, tool_name: str) -> None:
-        self._called[session_id].append(tool_name)
+        bucket = self._called.get(session_id)
+        if bucket is None:
+            bucket = []
+            self._called[session_id] = bucket
+        else:
+            self._called.move_to_end(session_id)
+        bucket.append(tool_name)
+        while len(self._called) > self.max_sessions:
+            self._called.popitem(last=False)
 
     def called(self, session_id: str) -> list[str]:
         return list(self._called.get(session_id, []))
+
+    def export_session(self, session_id: str) -> list[str]:
+        return list(dict.fromkeys(self._called.get(session_id, ())))
+
+    def hydrate_from_state(self, session_id: str, state: Any, *, replace: bool = False) -> list[str]:
+        derived: list[str] = []
+        middle = getattr(state, "middle_context", None)
+        if isinstance(middle, dict):
+            harness_state = middle.get("globex_harness")
+            if isinstance(harness_state, dict):
+                saved = harness_state.get("sequencing_called")
+                if isinstance(saved, list):
+                    for name in saved:
+                        if isinstance(name, str) and name and name not in derived:
+                            derived.append(name)
+        for msg in getattr(state, "context", None) or ():
+            for block in getattr(msg, "content", None) or ():
+                if getattr(block, "type", None) != "tool_result":
+                    continue
+                result_state = str(getattr(block, "state", "")).lower()
+                tool_name = getattr(block, "name", None)
+                if result_state == "success" and isinstance(tool_name, str) and tool_name and tool_name not in derived:
+                    derived.append(tool_name)
+        existing = [] if replace else list(self._called.get(session_id, ()))
+        merged = list(dict.fromkeys([*derived, *existing]))
+        if merged or replace:
+            if merged:
+                self._called[session_id] = merged
+                self._called.move_to_end(session_id)
+                while len(self._called) > self.max_sessions:
+                    self._called.popitem(last=False)
+            else:
+                self._called.pop(session_id, None)
+        return merged
+
+    def snapshot_to_state(self, session_id: str, state: Any) -> None:
+        middle = getattr(state, "middle_context", None)
+        if not isinstance(middle, dict):
+            return
+        called = self.export_session(session_id)
+        if not called:
+            return
+        harness_state = middle.setdefault("globex_harness", {})
+        if isinstance(harness_state, dict):
+            harness_state["sequencing_called"] = called
 
     def reset(self, session_id: str) -> None:
         self._called.pop(session_id, None)

@@ -18,6 +18,7 @@ from app.infrastructure.langgraph_agent import Agent
 from app.infrastructure.rag.components import KnowledgeBase
 
 from app.application.agents.context_policy import build_context_config
+from app.application.agents.permissions import allow_business_tools
 from app.application.prompts.loader import load_prompts
 from app.application.tools.category_insight_tool import build_category_insight_tool
 from app.application.tools.product_search_tool import build_product_search_tool
@@ -62,13 +63,14 @@ class SearchAgentFactory:
         self.evidence_store = ContextEvidenceStore(settings.data_dir / "context_evidence.db")
         self.bind_harness(SequencingTracker(), LoopDetector(repeat_threshold=settings.loop_repeat_threshold))
 
-    def bind_harness(self, sequencing, loop_detector) -> None:
+    def bind_harness(self, sequencing, loop_detector, drift_detector=None) -> None:
         """主 Agent 和子 Agent 共用会话护栏，避免派发后重新计数。"""
-        self._sequencing, self._loop_detector = sequencing, loop_detector
+        self._sequencing, self._loop_detector, self._drift_detector = sequencing, loop_detector, drift_detector
 
     def _resilience(self) -> list:
         chain = [HarnessToolMiddleware(sequencing=self._sequencing,
-            loop_detector=self._loop_detector, bus=self._bus)] if self._settings.harness_enabled else []
+            loop_detector=self._loop_detector, bus=self._bus,
+            drift_detector=getattr(self, "_drift_detector", None))] if self._settings.harness_enabled else []
         return [*chain, ToolResilienceMiddleware(self._circuit_registry, self._bus)]
 
     def build_tools(self) -> list[FunctionTool]:
@@ -106,15 +108,17 @@ class SearchAgentFactory:
 
     def build(self) -> Agent:
         prompts = load_prompts()["sub_agents"]["search"]
-        return ContextAwareAgent(
-            name=prompts["name"],
-            system_prompt=prompts["system_prompt"],
-            model=create_chat_model(self._settings, throttle=self._throttle, bus=self._bus, throttle_factory=self._throttle_factory),
-            toolkit=Toolkit(tools=list(self.build_tools())),
-            middlewares=build_agent_middlewares(self._settings),
-            context_config=build_context_config(
-                self._settings.context_size,
-                self._settings.tool_result_limit,
+        return allow_business_tools(
+            ContextAwareAgent(
+                name=prompts["name"],
+                system_prompt=prompts["system_prompt"],
+                model=create_chat_model(self._settings, throttle=self._throttle, bus=self._bus, throttle_factory=self._throttle_factory),
+                toolkit=Toolkit(tools=list(self.build_tools())),
+                middlewares=build_agent_middlewares(self._settings),
+                context_config=build_context_config(
+                    self._settings.context_size,
+                    self._settings.tool_result_limit,
+                ),
+                react_config=ReActConfig(max_iters=6),
             ),
-            react_config=ReActConfig(max_iters=6),
         )

@@ -7,8 +7,8 @@
 
 设计取舍：
 
-    1. **不强制终止**，只回一条收敛提示，由调用方注入 observation。
-       硬终止会把「本来第 4 次调用就能成功」的正常重试也杀掉；
+    1. **先软预警后硬熔断**：达到 `repeat_threshold` 时先回收敛提示给模型自愈机会，
+       同一请求无进展连击达到 `hard_limit` 后由 `should_block` 熔断止血；
     2. **按会话隔离**。文档 17-3 的示例用了模块级 `_called_tools: list`，
        多会话并发时会互相污染（A 会话的调用记录算到 B 头上），
        这里改为按 shopping_session_id 分桶；
@@ -17,16 +17,17 @@
 """
 from __future__ import annotations
 
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 import hashlib
 import json
-from typing import Deque, Optional
+from typing import Any, Deque, Optional
 
-# 同工具、同参数、同结果在窗口内出现达此次数时提示，阈值保持不变。
 DEFAULT_REPEAT_THRESHOLD = 3
-# 滑动窗口长度
+DEFAULT_HARD_LIMIT = 5
+DEFAULT_EMPTY_STREAK_LIMIT = 4
 DEFAULT_WINDOW = 6
+_EMPTY_STREAK_TOOLS = frozenset({"product_search_tool", "category_insight_tool", "web_search_tool"})
 
 CONVERGE_HINT = (
     "检测到你已连续 {count} 次调用 {tool}，但仍未推进。"
@@ -38,6 +39,16 @@ PROGRESS_HINT = (
     "近期对 {tool} 的相同参数调用已得到相同结果 {count} 次，没有新进展。"
     "请优先使用已有证据回答；确需补充时明确缺失字段，或按返回的下一页位置查询。"
     "正常翻页、不同商品/字段及结果变化不属于此提示；历史结果不能替代当前状态核验。"
+)
+
+HARD_STOP_HINT = (
+    "检测到 {tool} 在近期已连续 {count} 次以相同参数得到相同结果且无新进展，系统已熔断本次重复调用。"
+    "请立即停止重复调用该工具，直接基于已有信息答复买家或如实说明无法获取的数据。"
+)
+
+EMPTY_STREAK_HINT = (
+    "近期已连续 {count} 次调用 {tool} 且均未找到有效候选。"
+    "请勿继续用相近检索词空搜：要么明显放宽筛选条件，要么如实告知买家当前未找到匹配商品并给出替代建议。"
 )
 
 
@@ -52,16 +63,62 @@ def _fingerprint(value) -> str:
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
+def _is_empty_search_result(result: Any) -> bool:
+    items = result if isinstance(result, list) else [result]
+    found_payload = False
+    for item in items:
+        data = item
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except (ValueError, TypeError):
+                continue
+        if isinstance(data, dict):
+            if "hits" in data and isinstance(data["hits"], list):
+                found_payload = True
+                if data["hits"]:
+                    return False
+            elif "insights" in data and isinstance(data["insights"], list):
+                found_payload = True
+                if data["insights"]:
+                    return False
+            elif "results" in data and isinstance(data["results"], list):
+                found_payload = True
+                if data["results"]:
+                    return False
+    return found_payload
+
+
 @dataclass
 class LoopDetector:
-    """按会话比较取证进展，不缓存或阻止工具执行。"""
-
     repeat_threshold: int = DEFAULT_REPEAT_THRESHOLD
     window: int = DEFAULT_WINDOW
-    _calls: dict[str, Deque[str]] = field(
-        default_factory=lambda: defaultdict(lambda: deque(maxlen=DEFAULT_WINDOW)),
-    )
-    _observations: dict[str, deque] = field(default_factory=dict)
+    hard_limit: int = DEFAULT_HARD_LIMIT
+    empty_streak_limit: int = DEFAULT_EMPTY_STREAK_LIMIT
+    max_sessions: int = 2048
+    _calls: OrderedDict[str, Deque[str]] = field(default_factory=OrderedDict)
+    _no_progress_streaks: OrderedDict[str, dict[tuple[str, str], tuple[str, int]]] = field(default_factory=OrderedDict)
+    _empty_streaks: OrderedDict[str, dict[str, int]] = field(default_factory=OrderedDict)
+
+    def _evict_if_needed(self, store: OrderedDict) -> None:
+        while len(store) > self.max_sessions:
+            store.popitem(last=False)
+
+    def _same_request_streak(self, session_id: str, tool_name: str, request_key: str) -> int:
+        streaks = self._no_progress_streaks.get(session_id)
+        if not streaks:
+            return 0
+        entry = streaks.get((tool_name, request_key))
+        return entry[1] if entry is not None else 0
+
+    def should_block(self, session_id: str, tool_name: str, arguments: dict) -> Optional[str]:
+        if self.hard_limit <= 0:
+            return None
+        request_key = _fingerprint(arguments)
+        count = self._same_request_streak(session_id, tool_name, request_key)
+        if count >= self.hard_limit:
+            return HARD_STOP_HINT.format(tool=tool_name, count=count)
+        return None
 
     def observe(self, session_id: str, tool_name: str, arguments: dict,
                 result, state: str) -> Optional[str]:
@@ -73,30 +130,43 @@ class LoopDetector:
         if state not in {'success', 'error'}:
             return None
         self.record(session_id, tool_name)
-        history = self._observations.get(session_id)
-        if history is None or history.maxlen != self.window:
-            history = self._observations[session_id] = deque(history or (), maxlen=self.window)
         request_key = _fingerprint(arguments)
         result_key = state + ':' + _fingerprint(result)
-        history.append((tool_name, request_key, result_key))
-        count = 0
-        for name, request, response in reversed(history):
-            if name != tool_name or request != request_key:
-                continue
-            if response != result_key:
-                break
-            count += 1
-        if count >= self.repeat_threshold:
-            return PROGRESS_HINT.format(tool=tool_name, count=count)
+
+        per_session = self._no_progress_streaks.setdefault(session_id, {})
+        self._no_progress_streaks.move_to_end(session_id)
+        self._evict_if_needed(self._no_progress_streaks)
+        streak_key = (tool_name, request_key)
+        prev = per_session.get(streak_key)
+        if prev is not None and prev[0] == result_key:
+            streak_count = prev[1] + 1
+        else:
+            streak_count = 1
+        per_session[streak_key] = (result_key, streak_count)
+
+        if streak_count >= self.repeat_threshold:
+            return PROGRESS_HINT.format(tool=tool_name, count=streak_count)
+
+        if tool_name in _EMPTY_STREAK_TOOLS and not arguments.get("offset"):
+            streaks = self._empty_streaks.setdefault(session_id, {})
+            self._empty_streaks.move_to_end(session_id)
+            self._evict_if_needed(self._empty_streaks)
+            if state == 'success' and _is_empty_search_result(result):
+                streaks[tool_name] = streaks.get(tool_name, 0) + 1
+                if self.empty_streak_limit > 0 and streaks[tool_name] >= self.empty_streak_limit:
+                    return EMPTY_STREAK_HINT.format(tool=tool_name, count=streaks[tool_name])
+            else:
+                streaks[tool_name] = 0
         return None
 
     def _bucket(self, session_id: str) -> Deque[str]:
-        bucket = self._calls[session_id]
-        # window 可被构造参数改写，defaultdict 的 maxlen 固定，故按需重建
-        if bucket.maxlen != self.window:
-            rebuilt: Deque[str] = deque(bucket, maxlen=self.window)
-            self._calls[session_id] = rebuilt
-            return rebuilt
+        bucket = self._calls.get(session_id)
+        if bucket is None or bucket.maxlen != self.window:
+            bucket = deque(bucket or (), maxlen=self.window)
+            self._calls[session_id] = bucket
+        else:
+            self._calls.move_to_end(session_id)
+        self._evict_if_needed(self._calls)
         return bucket
 
     def record(self, session_id: str, tool_name: str) -> None:
@@ -126,4 +196,5 @@ class LoopDetector:
     def reset(self, session_id: str) -> None:
         """一轮意图结束后清理，避免跨轮误判。"""
         self._calls.pop(session_id, None)
-        self._observations.pop(session_id, None)
+        self._no_progress_streaks.pop(session_id, None)
+        self._empty_streaks.pop(session_id, None)

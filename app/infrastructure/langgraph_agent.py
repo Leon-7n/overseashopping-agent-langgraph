@@ -18,6 +18,7 @@ import json
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Sequence
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any, TypedDict
 
 import json_repair
@@ -72,6 +73,14 @@ from app.infrastructure.agent_types import (
     UserConfirmResultEvent,
     UserMsg,
 )
+
+
+@dataclass(slots=True)
+class _ActionBatch:
+    allowed_pairs: list[tuple[ToolCallBlock, dict[str, Any]]]
+    ask_calls: list[ToolCallBlock]
+    denied_results: list[ToolResultBlock]
+    state_updates: dict[str, ToolCallState]
 
 
 class GraphTurnState(TypedDict, total=False):
@@ -168,7 +177,9 @@ class LangGraphAgent:
         self._compress_context_middlewares = [m for m in self.middlewares if _has_override(m, "on_compress_context")]
 
         self._read_hashes: dict[str, str] = {}
-        self.graph: CompiledStateGraph = self._build_graph()
+        builder = self._build_graph_builder()
+        self._turn_graph: CompiledStateGraph = builder.compile()
+        self.graph: CompiledStateGraph = builder.compile(checkpointer=self.checkpointer)
 
     @property
     def _system_prompt(self) -> str:
@@ -185,7 +196,7 @@ class LangGraphAgent:
 
     # ---- LangGraph StateGraph 构建与节点实现 ----
 
-    def _build_graph(self) -> CompiledStateGraph:
+    def _build_graph_builder(self) -> StateGraph:
         builder: StateGraph = StateGraph(GraphTurnState)
         builder.add_node("prepare_turn", self._node_prepare_turn)
         builder.add_node("decide", self._node_decide)
@@ -244,7 +255,7 @@ class LangGraphAgent:
             },
         )
         builder.add_edge("finalize", END)
-        return builder.compile(checkpointer=self.checkpointer)
+        return builder
 
     def _apply_confirmation_results(self, results: list[Any]) -> tuple[list[ToolCallBlock], list[ToolResultBlock]]:
         """把用户审批决定写回 AgentState，并返回批准执行列表与拒绝结果块。"""
@@ -343,7 +354,6 @@ class LangGraphAgent:
         if pending:
             return {"route": "acting"}
 
-        # 检查是否触发上下文自动压缩（仅在支持计数的模型且有上下文时判断，每轮最多触发一次前置整理）
         if (
             not state.get("compressed_once", False)
             and self.model is not None
@@ -352,12 +362,20 @@ class LangGraphAgent:
             and len(self.state.context) > 2
         ):
             prepared = await self._prepare_model_input()
-            tokens = await self.model.count_tokens(
-                messages=prepared["messages"],
-                tools=prepared.get("tools"),
+            decider = next(
+                (mw for mw in self._compress_context_middlewares if callable(getattr(mw, "should_compress", None))),
+                None,
             )
-            if tokens >= self.context_config.trigger_ratio * self.model.context_size:
-                return {"route": "compress"}
+            if decider is not None:
+                if await decider.should_compress(self, prepared):
+                    return {"route": "compress"}
+            else:
+                tokens = await self.model.count_tokens(
+                    messages=prepared["messages"],
+                    tools=prepared.get("tools"),
+                )
+                if tokens >= self.context_config.trigger_ratio * self.model.context_size:
+                    return {"route": "compress"}
 
         return {"route": "reasoning"}
 
@@ -513,7 +531,19 @@ class LangGraphAgent:
                     behavior=PermissionBehavior.DENY,
                     message=f"策略禁止执行工具 {tool_call.name}",
                 )
-            return PermissionDecision(behavior=PermissionBehavior.ALLOW)
+            if tool_call.state == ToolCallState.ALLOWED:
+                return PermissionDecision(behavior=PermissionBehavior.ALLOW)
+            if not getattr(perm_ctx, "enforce_allowlist", False):
+                return PermissionDecision(behavior=PermissionBehavior.ALLOW)
+            target = self.toolkit.get_tool(tool_call.name)
+            if target is not None and getattr(target, "is_read_only", False):
+                return PermissionDecision(behavior=PermissionBehavior.ALLOW)
+            if perm_ctx.allow_rules.get(tool_call.name):
+                return PermissionDecision(behavior=PermissionBehavior.ALLOW)
+            return PermissionDecision(
+                behavior=PermissionBehavior.ASK,
+                message=f"工具 {tool_call.name} 未在自动放行白名单中，需要人工确认后执行",
+            )
 
         chain = _default_check
         for middleware in reversed(self._check_permission_middlewares):
@@ -617,86 +647,86 @@ class LangGraphAgent:
                 if isinstance(block, ToolCallBlock) and block.id in updates:
                     block.state = updates[block.id]
 
+    def _partition_tool_calls(
+        self,
+        parsed_list: list[tuple[ToolCallBlock, dict[str, Any]]],
+        decisions: list[PermissionDecision],
+    ) -> _ActionBatch:
+        batch = _ActionBatch(allowed_pairs=[], ask_calls=[], denied_results=[], state_updates={})
+        for (call, parsed_args), decision in zip(parsed_list, decisions):
+            if decision.behavior == PermissionBehavior.ASK:
+                copied = call.model_copy(deep=True)
+                copied.state = ToolCallState.ASKING
+                batch.ask_calls.append(copied)
+                batch.state_updates[call.id] = ToolCallState.ASKING
+            elif decision.behavior == PermissionBehavior.DENY:
+                message = decision.message or "权限策略拒绝执行"
+                batch.state_updates[call.id] = ToolCallState.DENIED
+                self._emit(ToolResultStartEvent(tool_call_id=call.id, tool_call_name=call.name))
+                self._emit(
+                    ToolResultEndEvent(
+                        tool_call_id=call.id,
+                        tool_call_name=call.name,
+                        output=[TextBlock(text=message)],
+                        state=ToolResultState.DENIED,
+                    ),
+                )
+                batch.denied_results.append(
+                    ToolResultBlock(
+                        id=call.id,
+                        name=call.name,
+                        output=[TextBlock(text=message)],
+                        state=ToolResultState.DENIED,
+                    ),
+                )
+            else:
+                batch.allowed_pairs.append((call, parsed_args))
+        return batch
+
+    async def _execute_allowed_calls(
+        self,
+        allowed_pairs: list[tuple[ToolCallBlock, dict[str, Any]]],
+    ) -> list[ToolResultBlock]:
+        if not allowed_pairs:
+            return []
+        all_concurrent = all(
+            getattr(self.toolkit.get_tool(call.name), "is_concurrency_safe", False)
+            for call, _ in allowed_pairs
+        )
+        if all_concurrent and len(allowed_pairs) > 1:
+            results = list(
+                await asyncio.gather(
+                    *(self._execute_single_tool(call, args) for call, args in allowed_pairs),
+                ),
+            )
+        else:
+            results = [await self._execute_single_tool(call, args) for call, args in allowed_pairs]
+        self._mark_tool_calls_state({call.id: ToolCallState.FINISHED for call, _ in allowed_pairs})
+        return results
+
     async def _node_acting(self, state: GraphTurnState) -> dict[str, Any]:
         calls = list(state.get("pending_tool_calls") or [])
         if not calls:
             return {"route": "decide"}
 
         parsed_list = [(call, _parse_tool_args(call.input)) for call in calls]
-        decisions: list[PermissionDecision] = []
-        for call, parsed_args in parsed_list:
-            decisions.append(await self._check_permission(call, parsed_args))
+        decisions = [await self._check_permission(call, parsed_args) for call, parsed_args in parsed_list]
+        batch = self._partition_tool_calls(parsed_list, decisions)
+        if batch.state_updates:
+            self._mark_tool_calls_state(batch.state_updates)
 
-        ask_calls: list[ToolCallBlock] = []
-        allowed_pairs: list[tuple[ToolCallBlock, dict[str, Any]]] = []
-        immediate_results: list[ToolResultBlock] = []
-        state_updates: dict[str, ToolCallState] = {}
+        executed_results = await self._execute_allowed_calls(batch.allowed_pairs)
+        all_results = [*batch.denied_results, *executed_results]
+        if all_results:
+            self.state.context.append(Msg(name="tool", role="assistant", content=all_results))
 
-        for (call, parsed_args), decision in zip(parsed_list, decisions):
-            if decision.behavior == PermissionBehavior.ASK:
-                copied = call.model_copy(deep=True)
-                copied.state = ToolCallState.ASKING
-                ask_calls.append(copied)
-                state_updates[call.id] = ToolCallState.ASKING
-            elif decision.behavior == PermissionBehavior.DENY:
-                state_updates[call.id] = ToolCallState.DENIED
-                self._emit(ToolResultStartEvent(tool_call_id=call.id, tool_call_name=call.name))
-                self._emit(
-                    ToolResultEndEvent(
-                        tool_call_id=call.id,
-                        tool_call_name=call.name,
-                        output=[TextBlock(text=decision.message or "权限策略拒绝执行")],
-                        state=ToolResultState.DENIED,
-                    ),
-                )
-                immediate_results.append(
-                    ToolResultBlock(
-                        id=call.id,
-                        name=call.name,
-                        output=[TextBlock(text=decision.message or "权限策略拒绝执行")],
-                        state=ToolResultState.DENIED,
-                    ),
-                )
-            else:
-                allowed_pairs.append((call, parsed_args))
-
-        if state_updates:
-            self._mark_tool_calls_state(state_updates)
-
-        if ask_calls:
-            if immediate_results:
-                self.state.context.append(Msg(name="tool", role="assistant", content=immediate_results))
-            self._emit(RequireUserConfirmEvent(reply_id=self.state.reply_id, tool_calls=ask_calls))
+        if batch.ask_calls:
+            self._emit(RequireUserConfirmEvent(reply_id=self.state.reply_id, tool_calls=batch.ask_calls))
             return {
-                "pending_tool_calls": ask_calls,
+                "pending_tool_calls": batch.ask_calls,
                 "awaiting_confirmation": True,
                 "route": "hitl_interrupt",
             }
-
-        # 判断是否可并发执行工具批次（所有获批工具均标记 is_concurrency_safe 时并发）
-        all_concurrent = bool(allowed_pairs) and all(
-            getattr(self.toolkit.get_tool(call.name), "is_concurrency_safe", False)
-            for call, _ in allowed_pairs
-        )
-        executed_results: list[ToolResultBlock] = []
-        if all_concurrent and len(allowed_pairs) > 1:
-            executed_results = list(
-                await asyncio.gather(
-                    *(self._execute_single_tool(call, args) for call, args in allowed_pairs),
-                ),
-            )
-        else:
-            for call, args in allowed_pairs:
-                executed_results.append(await self._execute_single_tool(call, args))
-
-        for call, _ in allowed_pairs:
-            state_updates[call.id] = ToolCallState.FINISHED
-        if state_updates:
-            self._mark_tool_calls_state(state_updates)
-
-        all_results = [*immediate_results, *executed_results]
-        if all_results:
-            self.state.context.append(Msg(name="tool", role="assistant", content=all_results))
 
         return {
             "pending_tool_calls": [],
@@ -937,7 +967,6 @@ class LangGraphAgent:
 
             async def _run_graph() -> None:
                 try:
-                    config = {"configurable": {"thread_id": f"{self.state.session_id}:{uuid.uuid4().hex[:8]}"}}
                     initial: GraphTurnState = {
                         "inputs": turn_inputs,
                         "iteration": 0,
@@ -950,7 +979,7 @@ class LangGraphAgent:
                         "enable_langgraph_interrupt": False,
                         "route": "decide",
                     }
-                    async for snapshot in self.graph.astream(initial, config=config, stream_mode="values"):
+                    async for snapshot in self._turn_graph.astream(initial, stream_mode="values"):
                         final_state.update(snapshot)
                 except asyncio.CancelledError:
                     queue.put_nowait(

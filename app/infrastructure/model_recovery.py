@@ -29,7 +29,13 @@ response_observation = ContextVar('model_response_observation', default=None)
 class ResponseObservation:
     reason: str | None = None
     saw_tool: bool = False
+    saw_text: bool = False
+    saw_thinking: bool = False
     protocol_status: str | None = None
+
+    @property
+    def empty_truncated(self) -> bool:
+        return self.reason == 'length' and not self.saw_tool and not self.saw_text
 
     def observe(self, response, protocol_status):
         if protocol_status is not None:
@@ -41,6 +47,10 @@ class ResponseObservation:
                 self.reason = choice.finish_reason
             message = getattr(choice, 'delta', None) or getattr(choice, 'message', None)
             self.saw_tool |= bool(getattr(message, 'tool_calls', None))
+            self.saw_text |= bool(getattr(message, 'content', None))
+            self.saw_thinking |= bool(
+                getattr(message, 'reasoning_content', None) or getattr(message, 'reasoning', None),
+            )
 
 
 class IncompleteModelResponse(RuntimeError):
@@ -107,6 +117,12 @@ async def recover_response(model, messages, tools, tool_choice, kwargs, *, enabl
         if not isinstance(response, AsyncIterable):
             if isinstance(response, ChatResponse):
                 response.metadata['raw_finish_reason'] = observation.reason
+                if observation.empty_truncated:
+                    response.metadata['empty_truncated'] = True
+                    record_context_diagnostic({
+                        'type': 'empty_truncated_response',
+                        'saw_thinking': observation.saw_thinking,
+                    })
             return response
         async def passthrough():
             try:
@@ -114,6 +130,12 @@ async def recover_response(model, messages, tools, tool_choice, kwargs, *, enabl
                 async for part in response:
                     if isinstance(part, ChatResponse) and part.is_last:
                         part.metadata['raw_finish_reason'] = observation.reason
+                        if observation.empty_truncated:
+                            part.metadata['empty_truncated'] = True
+                            record_context_diagnostic({
+                                'type': 'empty_truncated_response',
+                                'saw_thinking': observation.saw_thinking,
+                            })
                     yield part
             finally:
                 if hasattr(response, 'aclose'):
@@ -197,11 +219,13 @@ async def recover_response(model, messages, tools, tool_choice, kwargs, *, enabl
                 elif text or previous_text:
                     hint = '接着已生成正文的中断位置继续，不重复开头和已完成内容。本次禁止调用工具；已有工具结果仍有效，不重新执行。'
                     choice = ToolChoice(mode='none')
+                elif truncated and observation.saw_thinking:
+                    hint = '上次响应因思考过程过长触及输出上限，未生成可见正文。请省略冗长思考，直接输出简洁、完整的最终答复。'
                 else:
                     hint = '上次响应尚未产生可用内容，请继续完成当前买家请求。'
                 rows = [*rows, UserMsg('response_recovery', hint)]
                 record_context_diagnostic({'type': 'response_recovery', 'attempt': number + 1,
-                    'reason': 'incomplete_tool' if retry_tool else 'length' if truncated else 'connection',
+                    'reason': 'incomplete_tool' if retry_tool else 'thinking_length' if (truncated and not text and observation.saw_thinking) else 'length' if truncated else 'connection',
                     'partial_text_preserved': bool(previous_text)})
                 response, observation, error = await attempt(rows, choice, number + 1)
         finally:

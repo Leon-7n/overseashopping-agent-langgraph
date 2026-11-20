@@ -14,18 +14,18 @@ from app.infrastructure.context import ShoppingContext
 from app.infrastructure.context_products import business_view, token_estimate, result_identity
 from app.infrastructure.context_state import next_state_message, project_state_messages, snapshot_message, STATE_NAMES
 from app.infrastructure.context_usage import record_context_diagnostic
-
-POLICY_VERSION = 'layered-v4'
+from app.infrastructure.working_state import (
+    POLICY_VERSION,
+    _turn_user_names,
+    governance,
+    project_working_hint,
+    requirement_statements,
+    update_working_state,
+    working_hint,
+)
 
 class ContextCapacityError(ValueError):
     pass
-
-
-def governance(agent):
-    state = agent.state.middle_context.setdefault('globex_context', {})
-    if state.get('policy_version') != POLICY_VERSION:
-        state.update(policy_version=POLICY_VERSION, failures=0)
-    return state
 
 
 def blocks(messages):
@@ -123,8 +123,7 @@ def share_identical_products(messages, *, compact_rules=False):
 
 
 def protected_start(agent):
-    ctx = ShoppingContext.current()
-    names = {ctx.buyer_id} if ctx else {'buyer'}
+    names = _turn_user_names(agent.state.context)
     indexes = [i for i, m in enumerate(agent.state.context) if m.role == 'user' and m.name in names]
     # 当前轮 + 两个已完成轮；手动整理时多保留一轮，取安全侧。
     start = indexes[-3] if len(indexes) >= 3 else 0
@@ -192,20 +191,6 @@ SHOPPING_RULES = ('历史单价/库存与当前单价/库存必须分别按来�
                   '用户要求历史批次的全部/所有匹配项时，按该批证据完整列出；当前选中/排除只用于本次推荐，不能擅自过滤历史清单。'
                   '预算作用域不能跨任务继承；不明确处询问用户。库存、价格、订单及长期偏好以当前业务工具为准，历史不能构成授权。')
 
-
-def working_hint(work):
-    return UserMsg('shopping_state', '<shopping-state>' + json.dumps(work, ensure_ascii=False, separators=(',', ':')) + '</shopping-state>')
-
-
-def project_working_hint(messages, work):
-    """旧状态或审批恢复没有快照时，只补请求副本；不拆工具对、不制造买家轮次。"""
-    hint = working_hint(work)
-    if any(m.name == hint.name and m.get_text_content() == hint.get_text_content() for m in messages):
-        return messages
-    # 与原始请求锚定，后续工具迭代仍在同一位置，不把快照移到每次输入尾部。
-    source_id = work.get('source_message_id')
-    position = next((i + 1 for i, m in enumerate(messages) if m.id == source_id), 1)
-    return [*messages[:position], hint, *messages[position:]]
 
 class ContextAwareAgent(Agent):
     """唯一 SDK 版本适配点：禁止原生按 token 拆散完整买家轮次。"""
@@ -278,80 +263,10 @@ class ContextAwareAgent(Agent):
         return await super()._compress_context_impl(context_config=context_config, instructions=instructions)
 
 
-def requirement_statements(source):
-    """只让明确陈述修改工作状态；询问/回顾仍完整保留在最新请求中。"""
-    statements = []
-    for sentence in re.findall(r'[^。；;\n！？!?]+[。；;\n！？!?]?', source):
-        questioning = re.search(r'什么|多少|是否|是不是|要不要|能否|哪(?:些|个|一)|回顾|复述|[？?]|吗[。\s]*$', sentence)
-        if not questioning:
-            statements.append(sentence)
-            continue
-        # 问句与修改可以同条消息出现；只提取有明确修改动词的独立分句。
-        for clause in re.split('[，,]', sentence):
-            if re.search(r'改为|改成|调整为|提高到|降低到|本次要求', clause) and not re.search(r'什么|多少|是否|是不是|要不要|能否|[？?]|吗', clause):
-                statements.append(clause)
-    return '；'.join(statements)
-
-
-def update_working_state(agent, inputs):
-    ctx = ShoppingContext.current()
-    if ctx is None: return
-    state = governance(agent)
-    work = state.setdefault('working', {'constraints': {}, 'selected': [], 'excluded': [], 'comparisons': [], 'pending': []})
-    for msg in inputs:
-        if getattr(msg, 'name', None) != ctx.buyer_id or getattr(msg, 'role', None) != 'user': continue
-        source = msg.get_text_content()
-        if not source: continue
-        source_id = getattr(msg, 'id', None) or hashlib.sha256(source.encode()).hexdigest()
-        if state.get('latest_user_id') == source_id: continue
-        state['latest_user_id'] = source_id
-        requirements = requirement_statements(source)
-        if not work.get('goal') or re.search(r'换个需求|换一类|新的需求|另外买|重新开始|现在想买|接下来买', requirements):
-            work.update(goal=source, constraints={}, selected=[], excluded=[], comparisons=[], pending=[])
-            work.pop('exclusion_reasons', None)
-        work['latest_request'] = source
-        work['source_message_id'] = source_id
-        budget = re.search(r'(?:预算|不超过|控制在|最多)\s*(?:改为|改成|调整为|提高到|降低到)?\s*(\d+(?:\.\d+)?)\s*(元|人民币|美元|美金|日元|欧元|CNY|USD|JPY|EUR)?', requirements, re.I)
-        if budget and (budget.group(2) or budget.group(0).startswith('预算')):
-            unit = budget.group(2)
-            currency = {'元':'CNY','人民币':'CNY','美元':'USD','美金':'USD','日元':'JPY','欧元':'EUR'}.get(unit, unit.upper() if unit else None)
-            work['constraints']['budget'] = {'value': budget.group(1), 'currency': currency or '待确认', 'scope':'本次选购', 'source':budget.group(0), 'message_id':source_id}
-        country = re.search(r'(?:收货国家|寄到|配送至|发往)\s*(?:[：:]|改为|改成|调整为)?\s*(中国|美国|日本|德国|英国|CN|US|JP|DE|GB)', requirements, re.I)
-        if country:
-            work['constraints']['destination'] = {'value': {'中国':'CN','美国':'US','日本':'JP','德国':'DE','英国':'GB'}.get(country.group(1),country.group(1).upper()), 'scope':'本次选购','source':country.group(0),'message_id':source_id}
-        # 保留原话，不把规则识别结果当作用户授权或长期偏好。
-        clauses = [s.strip() for s in re.split('[，,。；;\n]', requirements) if s.strip()]
-        attribute_patterns = {
-            'capacity':r'\d.*(?:升|[lL]\b)|容量', 'color':r'颜色|黑色|蓝色|深色|浅色',
-            'purpose':r'通勤|出差|登山|露营|用途', 'weight':r'轻便|轻量|重量|耐用|抗造',
-            'quantity':r'数量|\d+\s*件',
-            'material_leather':r'真皮|皮革', 'material_plastic':r'塑料|合成聚合物',
-            'material_wool':r'羊毛', 'material_metal':r'金属', 'waterproof':r'防水|防泼水',
-        }
-        for attribute, pattern in attribute_patterns.items():
-            relevant = [clause for clause in clauses if re.search(pattern, clause)]
-            if relevant:
-                work['constraints'][attribute] = {'source':'；'.join(relevant), 'excerpts':relevant,
-                    'message_id':source_id, 'scope':'本次选购；以最新原文为准'}
-        ids = re.findall(r'(?<![A-Za-z0-9])P\d+(?:-S\d+)?(?![A-Za-z0-9])', source)
-        work['referenced'] = list(dict.fromkeys(ids))
-        # 逗号既可能列举比较对象，也可能开始相反决策；仅在后者处分句。
-        decision_boundary = r'[。；;\n]|[，,]\s*(?=(?:排除|淘汰|不选|不要|选中|选择|就要|就选|改选|比较|对比)\s*P\d)'
-        for clause in re.split(decision_boundary, requirements):
-            clause_ids = re.findall(r'(?<![A-Za-z0-9])P\d+(?:-S\d+)?(?![A-Za-z0-9])', clause)
-            if not clause_ids: continue
-            if re.search(r'排除|淘汰|不选|不要\s*P\d', clause):
-                work['excluded'] = list(dict.fromkeys([*work.get('excluded',[]), *clause_ids]))
-                work['selected'] = [x for x in work.get('selected',[]) if not any(x==y or x.startswith(y+'-') for y in clause_ids)]
-                for identifier in clause_ids:
-                    work.setdefault('exclusion_reasons',{})[identifier] = {'source':clause,'message_id':source_id}
-            elif re.search(r'比较|对比', clause):
-                work['comparisons'] = clause_ids
-            elif re.search(r'(?:选中|选择|就要|就选|改选)\s*P\d',clause):
-                previous = [] if re.search(r'改选\s*P\d', clause) else work.get('selected',[])
-                work['selected'] = list(dict.fromkeys([*previous, *clause_ids]))
-                work['excluded'] = [x for x in work.get('excluded',[]) if not any(x==y or y.startswith(x+'-') for y in clause_ids)]
-        work['pending'] = ['需按当前工具/账本核验，摘要不构成授权']
+def _drop_stale_memory_hints(agent) -> None:
+    hints = [m for m in agent.state.context if m.name == 'memory_hint']
+    if hints:
+        agent.state.context = [m for m in agent.state.context if m.name != 'memory_hint' or m is hints[-1]]
 
 
 class LayeredContextMiddleware(MiddlewareBase):
@@ -428,15 +343,90 @@ class LayeredContextMiddleware(MiddlewareBase):
         if available <= 0: raise ContextCapacityError('模型窗口不足以保留回复和安全空间')
         return min(self.target_tokens, available), available
 
-    async def count(self, agent, messages=None, tools=None):
+    async def _count_details(self, agent, messages=None, tools=None, *, already_shared=False):
         if messages is None:
             prepared = await agent._prepare_model_input()
             messages, tools = prepared['messages'], prepared.get('tools')
         from app.infrastructure.model_counting import count_model_input
-        count = await count_model_input(agent.model,
-            share_identical_products(messages, compact_rules=self.compact_result_rules), tools,
+        target_messages = messages if already_shared else share_identical_products(messages, compact_rules=self.compact_result_rules)
+        return await count_model_input(agent.model, target_messages, tools,
             governance(agent).get('calibration', {}))
-        return count['estimated_input_tokens']
+
+    async def count(self, agent, messages=None, tools=None):
+        return (await self._count_details(agent, messages, tools))['estimated_input_tokens']
+
+    def _prune_plan(self, agent, *, capacity_pressure=False):
+        state = governance(agent)
+        consumed = state.get('consumed', {})
+        candidates = [(m, b, read_output(b)) for m, b in blocks(agent.state.context)]
+        candidates = [(m, b, p) for m, b, p in candidates if p and ('hits' in p or p.get('source') == 'session_evidence') and not b.metadata.get('context_archive')]
+        total = sum(token_estimate(p) for _, _, p in candidates)
+        config = [self.product_tokens, self.prune_low_ratio, self.timing]
+        watermark = state.get('product_watermark', {})
+        trigger = (watermark.get('trigger_tokens', self.product_tokens)
+                   if watermark.get('config') == config and not capacity_pressure else self.product_tokens)
+        protected = candidates[-2:]
+        protected_ids = {b.id for _, b, _ in protected}
+        protected_ids.update(b.id for _, b in blocks(agent.state.context[protected_start(agent):]))
+        work = state.get('working', {})
+        query = work.get('latest_request', '')
+        selected = set(work.get('selected', []) + work.get('comparisons', []) + re.findall(r'P\d+(?:-S\d+)?', query))
+        from app.application.tools.conversation_fact_lookup import explicit_lookup_batch
+        historical_comparison = bool(
+            re.search('历史|之前.*价格|原来.*价格|涨价|降价', query)
+            or explicit_lookup_batch(query) is not None
+        )
+        newest = {}
+        duplicated = set()
+        for _, block, payload in reversed(candidates):
+            keys = [result_identity(h, payload.get('query_conditions', {})) for h in payload.get('hits', [])]
+            if keys and all(key in newest for key in keys):
+                duplicated.add(block.id)
+            for key in keys:
+                newest.setdefault(key, block.id)
+        candidates.sort(key=lambda item: 0 if item[1].id in duplicated else 1)
+        eligible = []
+        for msg, block, payload in candidates:
+            if block.id in protected_ids and not (self.timing == 'entry'):
+                continue
+            if self.timing != 'entry' and consumed.get(block.id) != hashlib.sha256(str(block.output).encode()).hexdigest():
+                continue
+            if historical_comparison:
+                continue
+            hits = payload.get('hits', [])
+            selected_hits = [h for h in hits if h.get('product_id') in selected or any(s.get('sku_id') in selected for s in h.get('skus', []))]
+            if any(newest.get(result_identity(h, payload.get('query_conditions', {}))) == block.id for h in selected_hits):
+                continue
+            eligible.append((msg, block, payload))
+        return {
+            'candidates': candidates, 'eligible': eligible, 'total': total,
+            'trigger': trigger, 'config': config, 'protected_ids': protected_ids,
+        }
+
+    async def should_compress(self, agent, prepared=None) -> bool:
+        ctx = ShoppingContext.current()
+        if self.store is not None and ctx is not None:
+            plan = self._prune_plan(agent)
+            if plan['eligible']:
+                if self.timing == 'after_use':
+                    return True
+                if self.timing == 'pressure' and plan['total'] > plan['trigger']:
+                    return True
+        if getattr(agent, 'model', None) is None or getattr(agent.model, 'context_size', 0) <= 0:
+            return False
+        try:
+            target, _ = self.limits(agent)
+        except ContextCapacityError:
+            return True
+        messages = prepared['messages'] if prepared is not None else None
+        tools = prepared.get('tools') if prepared is not None else None
+        estimated = await self.count(agent, messages, tools)
+        if estimated >= target * 0.6 and sum(1 for m in agent.state.context if m.name == 'memory_hint') > 1:
+            return True
+        head, _ = compression_parts(agent)
+        if self.summary_enabled and estimated >= target * 0.8 and len(head) >= 4 and governance(agent).get('failures', 0) < 3:
+            return True
+        return False
 
     async def on_model_call(self, agent, input_kwargs, next_handler):
         # 只记录本次实际送入模型的工具结果，成功响应结束后才标记已读取。
@@ -459,10 +449,11 @@ class LayeredContextMiddleware(MiddlewareBase):
                 record_context_diagnostic({'type': 'fresh_product', 'reason': 'explicit_current_recheck'})
         actual_tools = overrides.get('tools', input_kwargs.get('tools'))
         target, available = self.limits(agent)
-        estimated = await self.count(agent, messages, actual_tools)
+        counted = await self._count_details(agent, messages, actual_tools, already_shared=True)
+        estimated = counted['estimated_input_tokens']
         if estimated > available:
             raise ContextCapacityError('当前请求与受保护信息超过安全窗口，请缩小本次比较范围；历史已保留')
-        raw = await agent.model.count_tokens(messages=messages, tools=actual_tools)
+        raw = counted['raw_tokens']
         model = input_kwargs.get('current_model', agent.model)
         from app.infrastructure.model_counting import model_identity
         identity = model_identity(model)
@@ -522,55 +513,34 @@ class LayeredContextMiddleware(MiddlewareBase):
 
     async def prune(self, agent, *, force=False, capacity_pressure=False):
         state = governance(agent)
-        consumed = state.get('consumed', {})
-        candidates = [(m,b,read_output(b)) for m,b in blocks(agent.state.context)]
-        candidates = [(m,b,p) for m,b,p in candidates if p and ('hits' in p or p.get('source')=='session_evidence') and not b.metadata.get('context_archive')]
-        total = sum(token_estimate(p) for _,_,p in candidates)
+        plan = self._prune_plan(agent, capacity_pressure=capacity_pressure)
+        candidates = plan['candidates']
+        total = plan['total']
+        trigger = plan['trigger']
+        config = plan['config']
+        protected_ids = plan['protected_ids']
         state['product_tokens'] = total
-        config = [self.product_tokens, self.prune_low_ratio, self.timing]
-        watermark = state.get('product_watermark', {})
-        trigger = (watermark.get('trigger_tokens', self.product_tokens)
-                   if watermark.get('config') == config and not capacity_pressure else self.product_tokens)
-        if not force and self.timing == 'pressure' and total <= trigger: return 0
+        if not force and self.timing == 'pressure' and total <= trigger:
+            return 0
         initial_total = total
         low_watermark = math.floor(self.product_tokens * self.prune_low_ratio)
-        protected = candidates[-2:]
-        protected_ids = {b.id for _,b,_ in protected}
-        # 同一轮可能有多批搜索，完整最近轮次比批次数量更优先。
-        protected_ids.update(b.id for _, b in blocks(agent.state.context[protected_start(agent):]))
-        work = state.get('working', {})
-        selected = set(work.get('selected', []) + work.get('comparisons', []) + re.findall(r'P\d+(?:-S\d+)?',work.get('latest_request','')))
-        query = work.get('latest_request','')
-        historical_comparison = bool(re.search('历史|之前.*价格|原来.*价格|涨价|降价',query))
         ctx = ShoppingContext.current()
-        if ctx is None: return 0
-        # 相同报价条件的旧观察优先回收，保持不同国家/数量/币种的观察独立。
-        newest = {}
-        duplicated = set()
-        for _, block, payload in reversed(candidates):
-            keys = [result_identity(h, payload.get('query_conditions',{})) for h in payload.get('hits',[])]
-            if keys and all(key in newest for key in keys): duplicated.add(block.id)
-            for key in keys: newest.setdefault(key, block.id)
-        candidates.sort(key=lambda item: 0 if item[1].id in duplicated else 1)
+        if ctx is None:
+            return 0
         archived = 0
-        for _,block,payload in candidates:
-            if block.id in protected_ids and not (self.timing=='entry'): continue
-            if self.timing != 'entry' and consumed.get(block.id) != hashlib.sha256(str(block.output).encode()).hexdigest(): continue
-            if self.timing == 'pressure' and total <= low_watermark and not force: break
+        for _, block, payload in plan['eligible']:
+            if self.timing == 'pressure' and total <= low_watermark and not force:
+                break
             hits = payload.get('hits', [])
-            if historical_comparison: continue
-            selected_hits = [h for h in hits if h.get('product_id') in selected or any(s.get('sku_id') in selected for s in h.get('skus',[]))]
-            if any(newest.get(result_identity(h, payload.get('query_conditions', {}))) == block.id for h in selected_hits): continue
-            # 保存成功才修改原结果；引用只对当前买家/会话可见。
             ref = payload.get('result_ref')
-            if not ref or await self.store.get(ctx.buyer_id,ctx.shopping_session_id,ref) is None:
-                ref = await self.store.save(ctx.buyer_id,ctx.shopping_session_id,'products' if 'hits' in payload else 'tool_archive', payload if 'hits' in payload else {'text':json.dumps(payload,ensure_ascii=False)})
-            replacement = {'result_ref':ref,'historical':True,'archived':True,
-                           'query_conditions':payload.get('query_conditions',{}),'total':len(hits),
-                           'notice':'旧结果已读取并归档。原始商品与顺序通过 conversation_fact_lookup 按引用回查；当前库存与价格必须重新核验。'}
-            set_output(block,replacement)
+            if not ref or await self.store.get(ctx.buyer_id, ctx.shopping_session_id, ref) is None:
+                ref = await self.store.save(ctx.buyer_id, ctx.shopping_session_id, 'products' if 'hits' in payload else 'tool_archive', payload if 'hits' in payload else {'text': json.dumps(payload, ensure_ascii=False)})
+            replacement = {'result_ref': ref, 'historical': True, 'archived': True,
+                           'query_conditions': payload.get('query_conditions', {}), 'total': len(hits),
+                           'notice': '旧结果已读取并归档。原始商品与顺序通过 conversation_fact_lookup 按引用回查；当前库存与价格必须重新核验。'}
+            set_output(block, replacement)
             block.metadata['context_archive'] = ref
-            total -= max(0,token_estimate(payload)-token_estimate(replacement))
+            total -= max(0, token_estimate(payload) - token_estimate(replacement))
             archived += 1
         state['product_tokens'] = total
         next_trigger = self.product_tokens
@@ -616,17 +586,26 @@ class LayeredContextMiddleware(MiddlewareBase):
         started = time.monotonic()
         old_state = agent.state.model_copy(deep=True)
         try:
-            archived = await self.prune(agent, force=force, capacity_pressure=before >= target*.6)
-            # 旧偏好提示由当轮最新注入替代，原文仍在持久聊天/证据内。
-            if before >= target*.6:
-                hints = [m for m in agent.state.context if m.name=='memory_hint']
-                if hints:
-                    agent.state.context = [m for m in agent.state.context if m.name!='memory_hint' or m is hints[-1]]
-            after = await self.count(agent)
+            head_before, _ = compression_parts(agent)
+            if force:
+                state['failures'] = 0
+            defer_prune_for_prefix = (
+                self.summary_mode == 'preserve_prefix'
+                and self.summary_enabled
+                and (force or before >= target * .8)
+                and before + 3000 <= available
+                and len(head_before) >= 4
+                and state.get('failures', 0) < 3
+            )
+            archived = 0
+            if not defer_prune_for_prefix:
+                archived = await self.prune(agent, force=force, capacity_pressure=before >= target * .6)
+                if before >= target * .6:
+                    _drop_stale_memory_hints(agent)
+            after = before if defer_prune_for_prefix else await self.count(agent)
             head, _ = compression_parts(agent)
             start = len(head)
-            if force: state['failures'] = 0
-            should_summary = (force or after >= target*.8) and start >= 4 and state.get('failures',0)<3
+            should_summary = (force or after >= target * .8) and start >= 4 and state.get('failures', 0) < 3
             changed = False
             if should_summary and self.summary_enabled:
                 ctx = ShoppingContext.current()
@@ -712,7 +691,9 @@ class LayeredContextMiddleware(MiddlewareBase):
                             await self.store.save(ctx.buyer_id,ctx.shopping_session_id,'rejected_summary',
                                 {'candidate':agent.state.summary,'source_ref':source_ref,'reason':str(error),'attempt':attempt+1})
                             attempts.append({'attempt':attempt+1,'status':'rejected','reason':type(error).__name__})
-                            if attempt == 1:
+                            from app.infrastructure.budget import get_budget
+                            budget = get_budget()
+                            if attempt == 1 or (budget is not None and budget.fallback_used):
                                 raise
                 finally:
                     context_call_kind.reset(kind_token)
@@ -729,6 +710,10 @@ class LayeredContextMiddleware(MiddlewareBase):
                     # 摘要提交时同步重建精确基线；该修改属于同一事务，失败随 old_state 回滚。
                     agent.state.context = [m for m in agent.state.context if m.name not in STATE_NAMES]
                     agent.state.context.insert(0, snapshot_message(state['working']))
+                if defer_prune_for_prefix:
+                    archived = await self.prune(agent, force=force, capacity_pressure=before >= target * .6)
+                    if before >= target * .6:
+                        _drop_stale_memory_hints(agent)
             elif should_summary and not self.summary_enabled and next_handler:
                 await next_handler()
             after = await self.count(agent)

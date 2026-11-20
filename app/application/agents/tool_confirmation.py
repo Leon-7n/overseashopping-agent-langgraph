@@ -44,5 +44,6 @@ def confirmation_inputs(agent,responses):
     calls={f'{event.reply_id}:{c.id}':c for c in event.tool_calls}
     if not responses or len({r['interrupt_id'] for r in responses})!=len(responses):raise ValueError('确认请求为空或重复')
     if any(r['interrupt_id'] not in calls for r in responses):raise ValueError('确认与当前会话待执行操作不一致')
+    if len(responses)!=len(calls):raise ValueError('请一次性确认或拒绝所有待处理操作')
     return UserConfirmResultEvent(reply_id=event.reply_id,confirm_results=[
         ConfirmResult(confirmed=r['approved'],tool_call=calls[r['interrupt_id']],rules=None) for r in responses])

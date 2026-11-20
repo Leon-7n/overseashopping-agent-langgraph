@@ -61,7 +61,8 @@ class BudgetCall:
         self.minimal_hint_tokens = estimate_input_tokens(
             [Msg(name="system", content=[TextBlock(text=MINIMAL_MODE_HINT)], role="system")], None,
         ) if self.budget else 0
-        self.output_limit = min(1024, int(kwargs.get("max_completion_tokens") or kwargs.get("max_tokens") or 1024))
+        explicit_output = kwargs.get("max_completion_tokens") or kwargs.get("max_tokens")
+        self.output_limit = int(explicit_output) if explicit_output else 1024
         self.reservation = None
         self.tier = current_tier()
         self.maximum_output = self.output_limit
@@ -190,7 +191,7 @@ class StreamClosingOpenAIChatModel(OpenAIChatModel):
                         'response_models': sorted(attempt.response_models) if attempt else [],
                         'response_ids': sorted(response_ids),
                         'protocol_status': protocol_status})
-            contract = ResponseContract(request, observe)
+            contract = ResponseContract(request, observe, allow_missing_required=_structured_call.get())
             response = await create(*args, **request)
             return ValidatedStream(response, contract) if request.get('stream') else contract.completion(response)
         self.client.chat.completions.create = observed_create
@@ -225,8 +226,8 @@ class StreamClosingOpenAIChatModel(OpenAIChatModel):
             estimate = await count_model_input(self, messages, tools)
             if estimate['estimated_input_tokens'] > input_limits(self, output)['input_budget']:
                 raise ContextCapacityError('所选模型的安全输入空间不足，请整理上下文或选择更大窗口；未发送模型请求')
-        if self.stream and getattr(tool_choice, 'mode', None) == 'product_search_tool':
-            # 兼容网关的强制函数参数流可能缺少完整结束标记；该只读取证使用完整响应。
+        if self.stream and not _structured_call.get() and getattr(tool_choice, 'mode', None) not in (None, 'auto', 'none', 'required'):
+            # 兼容网关的强制单函数参数流可能缺少完整结束标记；强制工具调用统一使用完整响应。
             # 请求局部副本保留原生解析、配额和计量，不切换模型、不重试，也不改共享流式配置。
             request_model = copy(self)
             request_model.stream = False
@@ -362,6 +363,8 @@ class ThrottledChatModel(StreamClosingOpenAIChatModel):
         # 包括 tool_choice 兼容重试以及输出格式校验失败的请求。
         call = BudgetCall(messages, tools, kwargs)
         if not call.acquire():
+            if call.budget is not None and call.budget.exhausted:
+                call.budget.fallback_used = True
             raise RuntimeError("本轮预算不足，保留最后有效摘要")
         if call.budget is not None:
             kwargs.pop("max_tokens", None)
@@ -419,20 +422,11 @@ class ThrottledChatModel(StreamClosingOpenAIChatModel):
                 cache_retry_target.reset(target)
                 cache_disabled.reset(disabled)
 
-    async def _call_throttled(
+    async def _run_attempt_in_slot(
         self,
-        messages: list[Msg],
-        tools: Optional[list[dict]] = None,
-        tool_choice: Optional[ToolChoice] = None,
-        **kwargs: Any,
+        budget_call: BudgetCall,
+        runner: Callable[[], Any],
     ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
-        budget_call = BudgetCall(messages, tools, kwargs)
-        if not budget_call.acquire():
-            return self._budget_fallback()
-        if budget_call.budget is not None:
-            kwargs.pop("max_tokens", None)
-            kwargs["max_completion_tokens"] = budget_call.maximum_output
-        # 手动进出上下文而非 async with：流式分支要把名额移交给包装生成器
         slot = self._throttle.slot()
         try:
             await slot.__aenter__()
@@ -444,9 +438,8 @@ class ThrottledChatModel(StreamClosingOpenAIChatModel):
         token = current_stream_finalizer.set(finalizer)
         budget_token = _budget_call.set(budget_call)
         try:
-            result = await self._call_with_fallback(messages, tools, tool_choice, **kwargs)
-            # ChatResponse 继承 DictMixin，hasattr 会把缺失字段变成 KeyError。
-            # 按类型检查异步迭代协议，且在退出异常保护前识别 SDK 吞掉的取消。
+            budget_call.mark_started()
+            result = await runner()
             if isinstance(result, AsyncIterable):
                 finalizer.add(result)
                 finalizer.bind_current_task()
@@ -466,6 +459,16 @@ class ThrottledChatModel(StreamClosingOpenAIChatModel):
         finalizer.last = result
         await finalizer.close()
         return result
+
+    async def _call_throttled(
+        self,
+        messages: list[Msg],
+        tools: Optional[list[dict]] = None,
+        tool_choice: Optional[ToolChoice] = None,
+        **kwargs: Any,
+    ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
+        budget_call = BudgetCall(messages, tools, kwargs)
+        return await self._call_with_fallback(messages, tools, tool_choice, budget_call=budget_call, **kwargs)
 
     def _budget_fallback(self) -> ChatResponse:
         budget = get_budget()
@@ -591,30 +594,30 @@ class ThrottledChatModel(StreamClosingOpenAIChatModel):
         messages: list[Msg],
         tools: Optional[list[dict]],
         tool_choice: Optional[ToolChoice],
+        *,
+        budget_call: BudgetCall | None = None,
         **kwargs: Any,
     ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
         last_error: Optional[BaseException] = None
-        budget_call = _budget_call.get()
+        call = budget_call or _budget_call.get() or BudgetCall(messages, tools, kwargs)
         for attempt in range(self._max_transient_retries + 1):
-            if attempt and budget_call is not None:
-                if not budget_call.acquire():
-                    return self._budget_fallback()
-                if budget_call.budget is not None:
-                    kwargs["max_completion_tokens"] = budget_call.maximum_output
+            if not call.acquire():
+                return self._budget_fallback()
+            if call.budget is not None:
+                kwargs.pop("max_tokens", None)
+                kwargs["max_completion_tokens"] = call.maximum_output
             try:
-                if budget_call is not None:
-                    budget_call.mark_started()
-                return await self._invoke_upstream(messages, tools, tool_choice, **kwargs)
+                return await self._run_attempt_in_slot(
+                    call,
+                    lambda: self._invoke_upstream(messages, tools, tool_choice, **kwargs),
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as err:
-                if budget_call is not None:
-                    budget_call.settle(None)
                 if not is_transient_error(err):
                     raise
                 last_error = err
                 if attempt < self._max_transient_retries:
-                    # 指数退避：网关速率类限流对固定间隔重试不敏感
                     delay = self._retry_base_seconds * (3**attempt)
                     logger.warning(
                         "模型 %s 遇上游瞬时故障，%.0fs 后重试（第 %d/%d 次）：%s",
@@ -627,15 +630,16 @@ class ThrottledChatModel(StreamClosingOpenAIChatModel):
             raise last_error  # type: ignore[misc]
 
         logger.warning("模型 %s 重试用尽，回退到 %s：%s", self.model, self._fallback.model, last_error)
-        if budget_call is not None:
-            if not budget_call.acquire():
-                return self._budget_fallback()
-            if budget_call.budget is not None:
-                kwargs["max_completion_tokens"] = budget_call.maximum_output
+        if not call.acquire():
+            return self._budget_fallback()
+        if call.budget is not None:
+            kwargs.pop("max_tokens", None)
+            kwargs["max_completion_tokens"] = call.maximum_output
         self._publish_fallback(str(last_error))
-        if budget_call is not None:
-            budget_call.mark_started()
-        return await self._invoke_fallback(messages, tools, tool_choice, **kwargs)
+        return await self._run_attempt_in_slot(
+            call,
+            lambda: self._invoke_fallback(messages, tools, tool_choice, **kwargs),
+        )
 
     def _publish_fallback(self, reason: str) -> None:
         if self._bus is None or self._fallback is None:

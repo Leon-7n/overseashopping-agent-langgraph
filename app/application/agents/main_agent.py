@@ -36,6 +36,7 @@ from app.application.agents.permissions import allow_business_tools
 from app.application.agents.search_agent import SearchAgentFactory
 from app.application.agents.trade_agent import TradeAgentFactory
 from app.application.harness.assertions import SequencingTracker
+from app.application.harness.drift_detector import DriftDetector
 from app.application.harness.loop_detector import LoopDetector
 from app.application.memory.preference_selector import PreferenceSelector
 from app.application.prompts.loader import load_prompts
@@ -73,6 +74,7 @@ class MainAgentFactory:
         throttle: GatewayThrottle,
         sequencing: Optional[SequencingTracker] = None,
         loop_detector: Optional[LoopDetector] = None,
+        drift_detector: Optional[DriftDetector] = None,
         preference_selector: Optional[PreferenceSelector] = None,
         capability_registry=None,
         buyer_skill_store=None,
@@ -105,8 +107,9 @@ class MainAgentFactory:
         self._loop_detector = loop_detector or LoopDetector(
             repeat_threshold=settings.loop_repeat_threshold,
         )
-        self._search_factory.bind_harness(self._sequencing, self._loop_detector)
-        self._trade_factory.bind_harness(self._sequencing, self._loop_detector)
+        self._drift_detector = drift_detector
+        self._search_factory.bind_harness(self._sequencing, self._loop_detector, self._drift_detector)
+        self._trade_factory.bind_harness(self._sequencing, self._loop_detector, self._drift_detector)
 
     def _resilience(self) -> list:
         """工具中间件链。
@@ -121,6 +124,7 @@ class MainAgentFactory:
                     sequencing=self._sequencing,
                     loop_detector=self._loop_detector,
                     bus=self._bus,
+                    drift_detector=self._drift_detector,
                 ),
             )
         chain.append(ToolResilienceMiddleware(self._circuit_registry, self._bus))

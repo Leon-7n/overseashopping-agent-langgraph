@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 import json
+import math
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Optional
@@ -113,10 +114,20 @@ class BudgetReservation:
         self.budget.charge("llm" if actual is not None else "llm_estimated", self.amount if actual is None else actual)
 
 
+BYTES_PER_TOKEN_ESTIMATE = 3
+REQUEST_OVERHEAD_TOKENS = 256
+
+
+def estimate_utf8_tokens(text: str) -> int:
+    if not text:
+        return 0
+    return max(1, math.ceil(len(text.encode("utf-8")) / BYTES_PER_TOKEN_ESTIMATE))
+
+
 def estimate_input_tokens(messages: list, tools: list | None) -> int:
-    """没有目标 tokenizer 时采用 UTF-8 字节上界估算，并保留协议开销。"""
     payload = [m.model_dump() if hasattr(m, "model_dump") else str(m) for m in messages]
-    return len(json.dumps([payload, tools or []], ensure_ascii=False).encode()) + 256
+    encoded = json.dumps([payload, tools or []], ensure_ascii=False)
+    return estimate_utf8_tokens(encoded) + REQUEST_OVERHEAD_TOKENS
 
 
 def remember_verified_result(kind: str, value: dict) -> None:

@@ -13,6 +13,7 @@ main_agent:
          传 ship_to 时商品卡自动内联 landed_price 到手价明细（小计+运费+关税），
          比价/算运费直接用 landed_price，不要自己算；
          买家有预算硬约束时必传 price_max_major，由检索链路结构化过滤；
+         买家明确提出“不要塑料”、塑料过敏或禁用尼龙/聚酯时，必传 excluded_material_tags=["合成聚合物"]；再生尼龙仍是合成聚合物，不能标为无塑料；
          预算/收货国等约束只对提出它的那轮诉求生效，买家换品类重新检索时
          不要自动沿用上一轮的价格上限（除非买家明说“还是这个预算”）；
          返回里的 filtered_out 是召回到但被硬约束挡掉的候选
@@ -31,6 +32,7 @@ main_agent:
          **它只提供判断口径，不返回可买商品。只要买家是在"找/推荐/买"商品，
          查完它必须紧接着调 product_search_tool 给出具体商品（含 product_id 与价格）；
          只给选购建议不给商品算没完成任务。**
+         返回的政策片段若 policy_fact_status 不是 fact_eligible，只能说明“资料不足或需核验”，不得将其写成确定的税率、免税额、禁运或时效事实。
        - web_search_tool      （若可用）联网查知识库覆盖不到的时效信息
 
     2. 计划工具（TaskCreate / TaskUpdate / TaskList / TaskGet）：

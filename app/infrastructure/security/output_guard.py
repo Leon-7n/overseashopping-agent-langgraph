@@ -21,7 +21,6 @@ import re
 
 REDACTED = "[已脱敏]"
 
-# 真实存在的内部工具名（与 app/application/tools/ 一致）
 _INTERNAL_TOOLS = (
     "product_search_tool",
     "category_insight_tool",
@@ -30,17 +29,27 @@ _INTERNAL_TOOLS = (
     "query_order_tool",
     "cancel_order_tool",
     "remember_preference_tool",
+    "update_preference_tool",
+    "forget_preference_tool",
+    "conversation_fact_lookup",
+    "show_shopping_form",
+    "load_agent_skill_tool",
+    "lookup_strategy_memory_tool",
     "task_dispatch",
+    "TaskCreate",
+    "TaskUpdate",
+    "TaskList",
+    "TaskGet",
 )
 
+_URL_STOP_CHARS = r"\s\u4e00-\u9fff，。！？；：、“”‘’（）【】《》\"'`)\]},;<>"
+
 SENSITIVE_PATTERNS: list[str] = [
-    # 会话内部 ID
     r"shopping_session_id\s*[:=]\s*[\w-]+",
-    # API Key 形态
-    r"sk-[a-zA-Z0-9]{20,}",
-    # 内部服务地址（容器网络内主机名）
-    r"https?://(?:vllm|reranker|qdrant|redis|opensearch)(?::\d+)?(?:/\S*)?",
-    # 内部工具名
+    r"sk-[a-zA-Z0-9_-]{20,}",
+    r"(?i)\bBearer\s+[A-Za-z0-9._+/=-]{20,}",
+    rf"(?:redis|rediss|mysql|postgres|postgresql)(?:\+[a-z0-9]+)?://[^:\s/@]+:[^@\s/]+@[^{_URL_STOP_CHARS}]+",
+    rf"https?://(?:vllm|reranker|qdrant|redis|opensearch)(?::\d+)?(?:/[^{_URL_STOP_CHARS}]*)?",
     r"\b(?:" + "|".join(_INTERNAL_TOOLS) + r")\b",
 ]
 
@@ -64,3 +73,106 @@ def audit_output(text: str) -> tuple[bool, str]:
         if count:
             safe = False
     return safe, cleaned
+
+
+_TOKEN_CHAR = r"[^\s\u4e00-\u9fff，。！？；：、“”‘’（）【】《》]"
+_SWALLOW_CHAR = r"[^\s\u4e00-\u9fff，。！？；：、“”‘’（）【】《》\"'`)\]},;<>]"
+
+_HOLD_TAIL_RE = re.compile(
+    rf"(?:"
+    rf"bearer(?:\s+{_TOKEN_CHAR}*)?"
+    rf"|shopping_session_id\s*(?:[:=]\s*[\w-]*)?"
+    rf"|[A-Za-z]{_TOKEN_CHAR}*"
+    rf")$",
+    re.IGNORECASE,
+)
+
+_SECRET_SCHEME_PREFIX_RE = re.compile(
+    r"(?:^|[\s\"'`({\[:=,;<>])("
+    r"bearer\s+"
+    r"|sk-"
+    r"|(?:redis|rediss|mysql|postgres|postgresql)(?:\+[a-z0-9]+)?://"
+    r"|https?://(?:vllm|reranker|qdrant|redis|opensearch)"
+    r")",
+    re.IGNORECASE,
+)
+
+_SWALLOW_CONT_RE = re.compile(rf"^{_SWALLOW_CHAR}+")
+
+
+class StreamingOutputGuard:
+    def __init__(self, *, enabled: bool = True, max_tail: int = 128) -> None:
+        self._enabled = enabled
+        self._max_tail = max(32, max_tail)
+        self._secret_tail_cap = max(self._max_tail, 1024)
+        self._buffer = ""
+        self._swallowing_secret = False
+        self.triggered = False
+
+    def feed(self, delta: str) -> str:
+        if not delta:
+            return ""
+        if not self._enabled:
+            return delta
+        if self._swallowing_secret:
+            cont = _SWALLOW_CONT_RE.match(delta)
+            if cont is not None:
+                delta = delta[cont.end():]
+                if not delta:
+                    return ""
+            self._swallowing_secret = False
+        self._buffer += delta
+        match = _HOLD_TAIL_RE.search(self._buffer)
+        if match is None:
+            safe, cleaned = audit_output(self._buffer)
+            if not safe:
+                self.triggered = True
+            self._buffer = ""
+            return cleaned
+
+        prefix = self._buffer[:match.start()]
+        tail = self._buffer[match.start():]
+        out_parts: list[str] = []
+        if prefix:
+            safe, cleaned_prefix = audit_output(prefix)
+            if not safe:
+                self.triggered = True
+            out_parts.append(cleaned_prefix)
+
+        if len(tail) > self._max_tail:
+            safe_tail, cleaned_tail = audit_output(tail)
+            if not safe_tail:
+                self.triggered = True
+                self._swallowing_secret = cleaned_tail.endswith(REDACTED)
+                self._buffer = ""
+                out_parts.append(cleaned_tail)
+            else:
+                scheme_match = _SECRET_SCHEME_PREFIX_RE.search(tail)
+                scheme_start = scheme_match.start(1) if scheme_match is not None else -1
+                if scheme_start >= 0 and (len(tail) - scheme_start) <= self._secret_tail_cap:
+                    if scheme_start > 0:
+                        safe_head, cleaned_head = audit_output(tail[:scheme_start])
+                        if not safe_head:
+                            self.triggered = True
+                        out_parts.append(cleaned_head)
+                    self._buffer = tail[scheme_start:]
+                else:
+                    cut = len(tail) - self._max_tail
+                    out_parts.append(tail[:cut])
+                    self._buffer = tail[cut:]
+        else:
+            self._buffer = tail
+        return "".join(out_parts)
+
+    def flush(self) -> str:
+        self._swallowing_secret = False
+        if not self._buffer:
+            return ""
+        text = self._buffer
+        self._buffer = ""
+        if not self._enabled:
+            return text
+        safe, cleaned = audit_output(text)
+        if not safe:
+            self.triggered = True
+        return cleaned

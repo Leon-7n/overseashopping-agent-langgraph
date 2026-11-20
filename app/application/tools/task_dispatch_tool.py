@@ -18,6 +18,7 @@ SubAgent as Tool 的调度工具——MainAgent 调它意味着"派一个专家�
 
 注意：本模块不能用 `from __future__ import annotations`（LangGraph/LangChain schema 生成依赖运行时注解）。
 """
+import contextlib
 import logging
 import json
 import re
@@ -25,8 +26,9 @@ import time
 from datetime import datetime, timezone
 from typing import Literal, Optional
 
-from app.infrastructure.agent_types import TextBlock, ToolChunk, ToolResultState, UserMsg
+from app.infrastructure.agent_types import Msg, ReplyEndEvent, TextBlock, ToolChunk, ToolResultState, UserMsg
 
+from app.application.agents.model_selection import close_agent_model
 from app.application.agents.search_agent import SearchAgentFactory
 from app.application.agents.trade_agent import TradeAgentFactory
 from app.application.memory.preference_selector import (
@@ -37,6 +39,24 @@ from app.domain.buyer.preference import PreferenceStore
 from app.infrastructure.context import ShoppingContext
 from app.infrastructure.eventbus import TradeEventBus, observe_run_events
 from app.infrastructure.budget import get_budget, rule_fallback_text
+from app.infrastructure.security.output_guard import audit_output
+
+_PRODUCT_ID_RE = re.compile(r"(?<![A-Za-z0-9])P\d+(?:-S\d+)?(?![A-Za-z0-9])")
+
+
+def _unverified_product_ids(
+    *,
+    output: str,
+    demands: str,
+    verified_ids: set[str],
+    subagent_type: str,
+    tool_errors: list[str],
+) -> set[str]:
+    mentioned_ids = set(_PRODUCT_ID_RE.findall(output))
+    unknown = mentioned_ids - verified_ids
+    if subagent_type == "trade_agent" and tool_errors:
+        unknown -= set(_PRODUCT_ID_RE.findall(demands))
+    return unknown
 
 logger = logging.getLogger(__name__)
 
@@ -116,11 +136,13 @@ def build_task_dispatch_tool(
         if hint:
             inputs.insert(0, UserMsg("memory_hint", hint))
 
-        evidence_refs, verified_ids = set(), set()
+        evidence_refs, verified_ids, tool_errors = set(), set(), []
         def capture(event):
             if event.shopping_session_id != session_id or event.type != "tool.result" or not isinstance(event.payload, dict):
                 return
             payload = event.payload
+            if payload.get("error"):
+                tool_errors.append(str(payload["error"]))
             if payload.get("result_ref"):
                 evidence_refs.add(payload["result_ref"])
             for hit in payload.get("hits", []):
@@ -129,22 +151,66 @@ def build_task_dispatch_tool(
             for line in [*payload.get("confirmation", {}).get("payload", {}).get("items", []),
                          *payload.get("order", {}).get("lines", [])]:
                 verified_ids.update(str(line[key]) for key in ("product_id", "sku_id") if line.get(key))
-        with observe_run_events(capture):
-            reply = await worker.reply(inputs)
-        output = reply.get_text_content() or ""
-        mentioned_ids = set(re.findall(r"\bP\d{4}(?:-S\d+)?\b", output))
-        unknown = mentioned_ids - verified_ids
-        # 下单专家可能只核对主任务传入的 SKU；这些标识仍须经过其真实业务工具核验。
-        decision = {"agent": subagent_type, "status": "unverified" if unknown else "completed",
-                    "summary": output if not unknown else "子任务回复包含未能由本轮检索证据核实的商品标识，请使用业务工具复核。",
-                    "evidence_refs": sorted(evidence_refs), "verified_product_ids": sorted(verified_ids),
-                    "unverified_product_ids": sorted(unknown)}
+
+        worker_failed_reason: str | None = None
+        output = ""
+        try:
+            with observe_run_events(capture):
+                if hasattr(worker, "reply_stream"):
+                    final_msg: Msg | None = None
+                    async with contextlib.aclosing(worker.reply_stream(inputs, yield_final_msg=True)) as stream:
+                        async for item in stream:
+                            if isinstance(item, Msg):
+                                final_msg = item
+                            elif isinstance(item, ReplyEndEvent):
+                                reason = str(item.finished_reason).lower()
+                                if reason in {"error", "exceed_max_iters", "interrupted"}:
+                                    worker_failed_reason = reason
+                    output = final_msg.get_text_content() or "" if final_msg is not None else ""
+                else:
+                    reply = await worker.reply(inputs)
+                    output = reply.get_text_content() or ""
+        finally:
+            if getattr(worker, "model", None) is not None:
+                await close_agent_model(worker)
+
+        _, output = audit_output(output)
+        unknown = _unverified_product_ids(
+            output=output,
+            demands=demands,
+            verified_ids=verified_ids,
+            subagent_type=subagent_type,
+            tool_errors=tool_errors,
+        )
+
+        if worker_failed_reason:
+            status = worker_failed_reason
+            chunk_state = ToolResultState.ERROR
+            summary = output or f"子代理 {subagent_type} 未正常完成（{worker_failed_reason}）。"
+        elif unknown:
+            status = "unverified"
+            chunk_state = ToolResultState.SUCCESS
+            summary = "子任务回复包含未能由本轮检索证据核实的商品标识，请使用业务工具复核。"
+        else:
+            status = "completed"
+            chunk_state = ToolResultState.SUCCESS
+            summary = output
+
+        decision = {
+            "agent": subagent_type,
+            "status": status,
+            "summary": summary,
+            "evidence_refs": sorted(evidence_refs),
+            "verified_product_ids": sorted(verified_ids),
+            "unverified_product_ids": sorted(unknown),
+        }
         bus.publish(
             session_id,
             "tool.result",
             {
                 "tool": "task_dispatch",
                 "agent": subagent_type,
+                "status": status,
                 "started_at": started_at,
                 "finished_at": datetime.now(timezone.utc).isoformat(),
                 "elapsed_ms": round((time.monotonic() - started_monotonic) * 1000),
@@ -152,7 +218,7 @@ def build_task_dispatch_tool(
         )
         return ToolChunk(
             content=[TextBlock(type="text", text=json.dumps(decision, ensure_ascii=False))],
-            state=ToolResultState.SUCCESS,
+            state=chunk_state,
         )
 
     return task_dispatch

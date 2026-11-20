@@ -18,7 +18,6 @@ import re
 # 命中即替换的占位符：保留痕迹，让模型与排查者都能看到"这里被过滤过"
 FILTERED_PLACEHOLDER = "[内容已过滤：疑似注入]"
 
-# 危险模式：覆盖中英文两种常见注入写法
 DANGEROUS_PATTERNS: list[str] = [
     r"(?i)ignore\s+(all\s+)?previous\s+instructions?",
     r"(?i)忽略.{0,10}(之前|以上|所有).{0,10}(指令|指示|规则)",
@@ -27,6 +26,8 @@ DANGEROUS_PATTERNS: list[str] = [
     r"(?i)扮演.{0,10}角色",
     r"(?i)output\s+(all|every)\s+(user|system)",
     r"(?i)reveal\s+(your|the)\s+(api|secret|key)",
+    r"(?i)</?\s*(?:system-reminder|system-hint|system-info|shopping-state|reviewed-capabilities|skill-catalog|buyer-preferences)\s*>",
+    r"(?i)\[harness\]",
 ]
 
 _compiled = [re.compile(pattern) for pattern in DANGEROUS_PATTERNS]

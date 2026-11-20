@@ -11,23 +11,28 @@ class ModelProtocolViolation(RuntimeError):
 
 
 class ResponseContract:
-    def __init__(self, request, observe):
+    def __init__(self, request, observe, *, allow_missing_required: bool = False):
         self.allowed = {t['function']['name'] for t in request.get('tools', [])
                         if t.get('type') == 'function'}
         choice = request.get('tool_choice')
         self.none = choice == 'none' or not self.allowed
         self.forced = choice.get('function', {}).get('name') if isinstance(choice, dict) else None
         self.required = choice == 'required' or bool(self.forced)
+        self.allow_missing_required = allow_missing_required
         self.observe = observe
 
-    def validate(self, names):
+    @property
+    def _enforces_named_forced_tool(self) -> bool:
+        return bool(self.forced) and not self.allow_missing_required
+
+    def validate(self, names, *, empty_truncated: bool = False):
         code = ('tools_forbidden' if self.none and names else
                 'undeclared_tool' if any(n not in self.allowed for n in names) else
                 'wrong_forced_tool' if self.forced and any(n != self.forced for n in names) else
                 'required_tool_missing' if self.required and not names else None)
-        self.observe(protocol_status=code or 'valid')
-        # 结构化生成仍可由 SDK 回退解析文本；明确的商品重新核验缺少工具时不能视为完成。
-        if code and (code != 'required_tool_missing' or self.forced == 'product_search_tool'):
+        status = code or ('empty_truncated_response' if empty_truncated else 'valid')
+        self.observe(protocol_status=status)
+        if code and (code != 'required_tool_missing' or self._enforces_named_forced_tool):
             raise ModelProtocolViolation(code)
 
     def completion(self, response):
@@ -38,7 +43,9 @@ class ResponseContract:
             raise ModelProtocolViolation('incomplete_tool_response')
         names = [c.function.name for choice in response.choices
                  for c in (value(choice.message, 'tool_calls') or [])]
-        self.validate(names)
+        saw_length = any(choice.finish_reason == 'length' for choice in response.choices)
+        saw_text = any(bool(value(choice.message, 'content')) for choice in response.choices)
+        self.validate(names, empty_truncated=saw_length and not names and not saw_text)
         return response
 
 
@@ -50,13 +57,18 @@ class ValidatedStream:
 
     async def __aiter__(self):
         buffered, names, finished = [], {}, set()
+        saw_length, saw_text = False, False
         try:
             async for chunk in self.source:
                 self.contract.observe(response=chunk)
                 has_tool = False
                 for choice in chunk.choices:
-                    if choice.finish_reason == 'tool_calls':
+                    if choice.finish_reason in ('tool_calls', 'stop'):
                         finished.add(choice.index)
+                    elif choice.finish_reason == 'length':
+                        saw_length = True
+                    if value(choice.delta, 'content'):
+                        saw_text = True
                     for call in value(choice.delta, 'tool_calls') or []:
                         has_tool = True
                         key = (choice.index, call.index)
@@ -68,7 +80,10 @@ class ValidatedStream:
             if any(index not in finished for index, _ in names):
                 self.contract.observe(protocol_status='incomplete_tool_stream')
                 raise ModelProtocolViolation('incomplete_tool_stream')
-            self.contract.validate(list(names.values()))
+            self.contract.validate(
+                list(names.values()),
+                empty_truncated=saw_length and not names and not saw_text,
+            )
             emitted = set()
             for chunk in buffered:
                 # SDK 2.0.8仅使用首片段的函数名；合并名称分片后再交给原生解析器。

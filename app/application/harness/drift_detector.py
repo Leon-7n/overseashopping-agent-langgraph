@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections import defaultdict
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable, Optional
 
@@ -72,6 +72,8 @@ class _SessionTrace:
     recent_actions: list[str] = field(default_factory=list)
     consecutive_empty: int = 0
     token_history: list[int] = field(default_factory=list)
+    blacklist_hits: list[str] = field(default_factory=list)
+    last_checked_round: int = 0
 
 
 @dataclass
@@ -101,11 +103,25 @@ class DriftDetector:
 
     check_interval: int = CHECK_INTERVAL
     judge: Optional[LlmJudge] = None
-    _traces: dict[str, _SessionTrace] = field(default_factory=lambda: defaultdict(_SessionTrace))
+    max_sessions: int = 2048
+    _traces: OrderedDict[str, _SessionTrace] = field(default_factory=OrderedDict)
+
+    def _trace(self, session_id: str, *, create: bool = True) -> Optional[_SessionTrace]:
+        trace = self._traces.get(session_id)
+        if trace is not None:
+            self._traces.move_to_end(session_id)
+            return trace
+        if not create:
+            return None
+        trace = _SessionTrace()
+        self._traces[session_id] = trace
+        while len(self._traces) > self.max_sessions:
+            self._traces.popitem(last=False)
+        return trace
 
     def start_turn(self, session_id: str, original_query: str) -> None:
-        trace = self._traces[session_id]
-        if not trace.original_query:
+        trace = self._trace(session_id)
+        if trace is not None and not trace.original_query:
             trace.original_query = original_query
             trace.keywords = extract_keywords(original_query)
 
@@ -116,20 +132,30 @@ class DriftDetector:
         *,
         result_empty: bool = False,
         tokens: int = 0,
+        blacklist_hits: Optional[list[str]] = None,
     ) -> None:
-        """记录一次 Act 的摘要与结果特征。"""
-        trace = self._traces[session_id]
+        trace = self._trace(session_id)
+        assert trace is not None
         trace.rounds += 1
         trace.recent_actions.append(summary)
-        del trace.recent_actions[:-3]  # 只留最近 3 轮
+        del trace.recent_actions[:-3]
         trace.consecutive_empty = trace.consecutive_empty + 1 if result_empty else 0
         if tokens > 0:
             trace.token_history.append(tokens)
+        if blacklist_hits:
+            for tag in blacklist_hits:
+                if tag not in trace.blacklist_hits:
+                    trace.blacklist_hits.append(tag)
 
     def due(self, session_id: str) -> bool:
-        """是否到了检测轮次。"""
-        trace = self._traces[session_id]
-        return trace.rounds > 0 and trace.rounds % self.check_interval == 0
+        trace = self._trace(session_id, create=False)
+        if trace is None:
+            return False
+        return (
+            trace.rounds > 0
+            and trace.rounds > trace.last_checked_round
+            and trace.rounds % self.check_interval == 0
+        )
 
     def computational_signals(
         self,
@@ -137,7 +163,9 @@ class DriftDetector:
         blacklist_hits: Optional[list[str]] = None,
     ) -> list[str]:
         """三类零成本信号 + 成本失控，返回命中的原因列表。"""
-        trace = self._traces[session_id]
+        trace = self._trace(session_id, create=False)
+        if trace is None:
+            return []
         reasons: list[str] = []
 
         # 1. 目标遗忘
@@ -152,8 +180,9 @@ class DriftDetector:
             reasons.append(f"连续 {trace.consecutive_empty} 次检索无候选")
 
         # 3. 偏好丢失
-        if blacklist_hits:
-            reasons.append(f"候选命中买家黑名单属性：{', '.join(blacklist_hits)}")
+        combined_hits = list(dict.fromkeys([*trace.blacklist_hits, *(blacklist_hits or ())]))
+        if combined_hits:
+            reasons.append(f"候选命中买家黑名单属性：{', '.join(combined_hits)}")
 
         # 4. 成本失控
         history = trace.token_history
@@ -175,13 +204,15 @@ class DriftDetector:
         if not self.due(session_id):
             return DriftReport()
 
+        trace = self._trace(session_id, create=False)
+        assert trace is not None
         report = DriftReport(reasons=self.computational_signals(session_id, blacklist_hits))
+        trace.last_checked_round = trace.rounds
+        trace.blacklist_hits.clear()
 
-        # 纯计算已判定漂移就不必再花钱问模型
         if report.reasons or self.judge is None:
             return report
 
-        trace = self._traces[session_id]
         if not trace.original_query or not trace.recent_actions:
             return report
         try:
@@ -192,7 +223,59 @@ class DriftDetector:
         return report
 
     def original_query(self, session_id: str) -> str:
-        return self._traces[session_id].original_query
+        trace = self._trace(session_id, create=False)
+        return trace.original_query if trace is not None else ""
+
+    def export_session(self, session_id: str) -> Optional[dict]:
+        trace = self._trace(session_id, create=False)
+        if trace is None or (not trace.original_query and trace.rounds == 0):
+            return None
+        return {
+            "original_query": trace.original_query,
+            "rounds": trace.rounds,
+            "recent_actions": list(trace.recent_actions[-3:]),
+            "consecutive_empty": trace.consecutive_empty,
+            "token_history": list(trace.token_history[-24:]),
+            "blacklist_hits": list(trace.blacklist_hits),
+            "last_checked_round": trace.last_checked_round,
+        }
+
+    def hydrate_from_state(self, session_id: str, state: object, *, replace: bool = False) -> None:
+        middle = getattr(state, "middle_context", None)
+        harness_state = middle.get("globex_harness") if isinstance(middle, dict) else None
+        saved = harness_state.get("drift_trace") if isinstance(harness_state, dict) else None
+        if not isinstance(saved, dict):
+            if replace:
+                self._traces.pop(session_id, None)
+            return
+        if not replace and session_id in self._traces:
+            return
+        original_query = str(saved.get("original_query") or "")
+        trace = _SessionTrace(
+            original_query=original_query,
+            keywords=extract_keywords(original_query),
+            rounds=int(saved.get("rounds") or 0),
+            recent_actions=[str(x) for x in (saved.get("recent_actions") or ())][-3:],
+            consecutive_empty=int(saved.get("consecutive_empty") or 0),
+            token_history=[int(x) for x in (saved.get("token_history") or ())][-24:],
+            blacklist_hits=[str(x) for x in (saved.get("blacklist_hits") or ())],
+            last_checked_round=int(saved.get("last_checked_round") or 0),
+        )
+        self._traces[session_id] = trace
+        self._traces.move_to_end(session_id)
+        while len(self._traces) > self.max_sessions:
+            self._traces.popitem(last=False)
+
+    def snapshot_to_state(self, session_id: str, state: object) -> None:
+        middle = getattr(state, "middle_context", None)
+        if not isinstance(middle, dict):
+            return
+        payload = self.export_session(session_id)
+        if payload is None:
+            return
+        harness_state = middle.setdefault("globex_harness", {})
+        if isinstance(harness_state, dict):
+            harness_state["drift_trace"] = payload
 
     def reset(self, session_id: str) -> None:
         self._traces.pop(session_id, None)
