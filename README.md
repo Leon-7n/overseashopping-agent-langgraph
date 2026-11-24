@@ -1,10 +1,10 @@
-# Globex · 跨境电商选购 Agent
+# 跨境电商 Agent
 
-基于 **LangGraph + LangChain + FastAPI + AG-UI + React** 的电商 Agent 工程。买家用自然语言描述需求，Agent 调用商品检索、品类知识和交易工具，页面实时渲染回答、商品卡和确认单；个人 Skill 与长期偏好可以直接在页面编写和保存。
+基于 **LangGraph + LangChain + FastAPI + AG-UI + React** 的跨境电商选购 Agent 工程。买家用自然语言描述需求，Agent 调用商品检索、品类知识、偏好与交易工具，页面实时渲染流式回答、商品卡和确认单；个人 Skill、长期偏好、模型连接与定时自动化均可在页面管理。
 
-这是带持久化、运行恢复、观测和评测机制的课程实战工程。商品来自版本化样例目录，订单是本地业务账本，尚未接入真实电商供给、支付或物流。正式质量与收益验收仍有未通过项；启动成功或单测通过不能替代效果验收。下文依次介绍启动、页面能力、技术架构、数据保存及验证方式。
+工程采用 DDD 洋葱架构，具备外置持久化与多 Pod 运行恢复、Layered 上下文治理、工具与流式输出安全护栏（Harness）、OpenTelemetry/Langfuse 观测及分层评测体系。商品来自版本化样例目录，订单是本地业务账本，尚未接入真实电商供给、支付或物流；正式质量与收益验收仍有未通过项，启动成功或单测通过不能替代效果验收。下文依次介绍启动、页面能力、技术架构、数据保存及验证方式。
 
-![Globex App 七页两排总览：首页、商品会话、收藏、订单、长期偏好、扩展和自动化](assets/readme/globex-app-overview.png)
+![跨境电商 Agent 页面总览：首页、商品会话、订单与收藏、长期偏好、我的 Skill、自动化与检索评测](assets/readme/globex-app-overview.png)
 
 <img width="900" height="539" alt="image" src="https://github.com/user-attachments/assets/7851f1f8-7ea2-47fa-a614-eac015112060" />
 
@@ -13,13 +13,13 @@
 
 | 方式 | 适合谁 | 需要什么 |
 | --- | --- | --- |
-| 让 Codex 帮忙启动 | 第一次接触工程、环境不熟悉 | 在 Codex 中打开本工程，准备可用模型凭据 |
+| 让 AI 编程助手帮忙启动 | 第一次接触工程、环境不熟悉 | 在 Codex / Claude Code 等助手中打开本工程，准备可用模型凭据 |
 | 本机双终端 | 开发、调试、修改前端 | Python 3.11–3.13、uv、Node.js 22、npm、模型服务 |
 | Docker Compose | 验证 API、worker、Redis、Qdrant 与静态前端组合 | Docker Engine/Desktop、Compose v2、模型服务 |
 
-### 让 Codex 帮忙跑起来
+### 让 AI 编程助手帮忙跑起来
 
-在 Codex 中打开 **`globex-agent` 目录**（包含本 README、`pyproject.toml`、`frontend/`），可以直接说：
+在 AI 编程助手中打开 **`overseashopping-agent-langgraph` 根目录**（包含本 README、`pyproject.toml`、`frontend/`；Python 包名仍为 `globex-agent`），可以直接说：
 
 > 帮我把这个项目跑起来。先读 README 和现有配置，检查前置环境与端口；保留现有数据和 .env，不要覆盖。安装缺失依赖，启动前后端，验证健康检查和一次真实页面选购，最后告诉我访问地址。缺少模型凭据时告诉我需要配置哪些字段，不要打印密钥。
 
@@ -27,7 +27,7 @@
 
 ### 本机启动：推荐开发路径
 
-以下命令均从 `globex-agent` 根目录执行。Python 版本范围由 `pyproject.toml` 约束；Node.js 22 与前端 Docker 构建保持一致。模型服务须支持 OpenAI 兼容协议、工具调用和流式输出，且当前账户能访问所选模型。
+以下命令均从 `overseashopping-agent-langgraph` 根目录执行。Python 版本范围由 `pyproject.toml` 约束；Node.js 22 与前端 Docker 构建保持一致。模型服务须支持 OpenAI 兼容协议、工具调用和流式输出，且当前账户能访问所选模型。
 
 **1. 检查环境、安装依赖。**
 
@@ -40,7 +40,7 @@ uv sync --frozen
 npm --prefix frontend ci
 ```
 
-机器缺少 uv、Python 或 Node.js 时，可让 Codex 按当前系统补齐。工程复制或移动后不要继续依赖旧虚拟环境的绝对路径；重新同步依赖，并优先使用下文的 `python -m` 入口。
+机器缺少 uv、Python 或 Node.js 时，可按当前系统安装或让 AI 编程助手协助补齐。工程复制或移动后不要继续依赖旧虚拟环境的绝对路径；重新同步依赖，并优先使用下文的 `python -m` 入口。
 
 **2. 配置模型。已有 `.env` 时直接编辑，不覆盖。**
 
@@ -59,7 +59,7 @@ LLM_FALLBACK_MODEL=qwen-plus
 EMBEDDING_MODEL=text-embedding-v4
 ```
 
-只有 `LLM_API_KEY` 非空才允许启动；占位字符串不能用于真实对话。Embedding 默认复用 LLM 的网关和密钥，网关不支持 embedding 时需单独配置 `EMBEDDING_BASE_URL`、`EMBEDDING_API_KEY`。环境变量优先于根目录 `.env`。首次启动会加载商品目录、初始化持久库，并尝试建立商品和知识向量索引，可能需要一段时间和 embedding 调用费用。
+只有 `LLM_API_KEY` 非空才允许启动；占位字符串不能用于真实对话。`LLM_FALLBACK_MODEL` 未配置时代码默认兜底为 `qwen-plus`，若当前网关无该模型或不需要回退，须显式设为 `LLM_FALLBACK_MODEL=`。Embedding 默认复用 LLM 的网关和密钥，网关不支持 embedding 时需单独配置 `EMBEDDING_BASE_URL`、`EMBEDDING_API_KEY`。环境变量优先于根目录 `.env`。首次启动会加载商品目录、初始化持久库，并尝试建立商品和知识向量索引，可能需要一段时间和 embedding 调用费用。
 
 需要供应商公开的 Think 输出时，可设置 `LLM_ENABLE_THINKING=1`（或 `true`）并重启后端；`0`／`false` 明确关闭，未设置或留空则不发送参数，保持原行为。此配置导入“当前网关”模型档案；页面只展示档案已声明的思考选项。兼容迁移的主模型和回退模型都继承该声明，因此两者须支持 `enable_thinking`；不支持时应配置兼容模型或留空 `LLM_FALLBACK_MODEL`。自定义连接按自身声明与校验结果使用思考开关或强度，不能按模型名称猜测。Think 可能增加耗时和用量；未返回 `reasoning_content`／`reasoning` 时，页面不会生成思考内容。Compose 已向 `app`／`worker` 透传这些配置；环境改动后需重新创建相应容器，已有会话仍按冻结版本执行，可在模型列表重新选择新版本。
 
@@ -115,7 +115,7 @@ npm --prefix frontend run preview -- --host 127.0.0.1 --port 5174 --strictPort
 | `/` 选择 Skill | 输入 `/` 选择方案后发送；服务端核对版本与内容哈希、读取正文，再交给 Agent 执行 |
 | 我的 Skill | 编写名称、使用场景和 Markdown 步骤；保存、修改、删除均走服务端；仅当前买家可用，不自动发布为公共方案 |
 | 长期偏好 | 添加、编辑、删除“喜欢／避免”；先提炼去噪再落库，正向偏好按持久向量召回、负向约束全量保留；Agent 的记住、修改、删除工具经原生审批后执行；页面支持版本校验及变更记录 |
-| 我的订单 | 按状态分页查看订单、商品明细和收货信息；取消需明确确认，刷新恢复终态 |
+| 订单与收藏 | 侧栏统一入口，内含“我的订单”（按状态分页查看明细与收货信息、确认后取消、刷新恢复终态）与“心选收藏”两个 Tab |
 | 自动化 | 每日、每周、单次或五字段 cron；绑定模型及 Skill，支持预览时间、暂停、立即执行、归档和执行记录。独立输出每次新会话；合并输出恢复同一会话的消息工作集后继续 |
 | 澄清选购需求 | Agent 调用澄清工具生成本次问题，前端只渲染；表单保存到服务端，提交后在同一会话继续核验商品 |
 | 对话历史 | 从服务端恢复完整会话、澄清状态与历史商品批次；浏览器缓存只用于加速；历史报价和库存需重新核验 |
@@ -145,33 +145,40 @@ npm --prefix frontend run preview -- --host 127.0.0.1 --port 5174 --strictPort
 
 ```mermaid
 flowchart TD
-    UI[React 页面：对话、商品卡、Skill、偏好] --> Client[官方 AG-UI Client]
-    Client -->|POST + SSE / 游标重连| API[FastAPI AG-UI 路由与持久运行日志]
-    API --> Orchestrator[Orchestrator：身份、会话、偏好、Skill、Prompt 版本]
-    Orchestrator --> Main[MainAgent 总调度]
-    UI --> Models[模型选择与管理 API]
-    Models --> Registry[ModelRegistry：目录、版本、凭据引用]
-    Registry --> ModelDB[(SQLite 模型配置 / 独立主密钥)]
-    Registry -->|每轮冻结模型快照| Orchestrator
-    Main --> Tools[检索、品类知识、偏好、交易工具]
-    Main -->|task_dispatch 按需派发| Sub[SearchAgent / TradeAgent]
+    UI["React 页面：对话、商品卡、Skill、偏好、自动化"] --> Client["官方 AG-UI Client"]
+    Client -->|"POST + SSE / 游标重连"| API["FastAPI AG-UI 路由与持久运行日志"]
+    API --> Orchestrator["Orchestrator：水合/租约/快照/流式消费"]
+    Orchestrator --> Guard["Harness 护栏与流式 L4 输出脱敏"]
+    Guard --> Main["MainAgent 总调度（_turn_graph / HITL）"]
+    UI --> Models["模型选择与管理 API"]
+    Models --> Registry["ModelRegistry：目录、版本、凭据引用"]
+    Registry --> ModelDB[("SQLite 模型配置 / 独立主密钥")]
+    Registry -->|"每轮冻结模型快照"| Orchestrator
+    Main --> Tools["检索、品类知识、偏好、交易工具"]
+    Main -->|"task_dispatch 按需派发 + L4/证据核验"| Sub["SearchAgent / TradeAgent"]
     Sub --> Tools
-    Tools --> Search[Embedding → Qdrant → Reranker]
-    Tools --> DB[(SQLite：会话、偏好、确认、订单、Skill)]
-    API --> Journal[(AG-UI 运行与事件日志)]
-    Legacy[旧 intents HTTP 接口] -->|启用队列时| Redis[Redis Streams]
-    Redis --> Worker[独立 worker]
+    Tools --> Search["Embedding → Qdrant → Reranker"]
+    Tools --> DB[("SQLite：会话/AgentState/偏好/确认/订单/Skill")]
+    Orchestrator <-->|"多 Pod 状态水合与快照"| DB
+    API --> Journal[("AG-UI 运行与事件日志")]
+    Auto["Automation Worker（内置或独立进程）"] --> Orchestrator
+    Legacy["旧 intents HTTP 接口"] -->|"启用队列时"| Redis["Redis Streams"]
+    Redis --> Worker["独立队列 worker"]
     Worker --> Orchestrator
-    Orchestrator -. OTLP .-> Trace[Langfuse / OTel Collector]
+    Orchestrator -. "OTLP" .-> Trace["Langfuse / OTel Collector"]
 ```
 
 - **前端与传输**：React 18、TypeScript、Vite；官方 `@ag-ui/client/core 0.0.59` 对接后端 `ag-ui-protocol 0.1.22`。组件消费结构化商品和确认数据，不从模型 Markdown 猜测价格、库存或订单状态。
-- **Agent 编排**：基于 [LangGraphAgent](app/infrastructure/langgraph_agent.py)（`StateGraph` + `MemorySaver` + `interrupt`/`Command`）与 [模型/工具契约层](app/infrastructure/agent_types.py)（`BaseChatModel` + `StructuredTool`），MainAgent 持有业务工具直接完成简单任务；需要并行、上下文隔离或长链时通过 `task_dispatch` 调用 SearchAgent/TradeAgent。子 Agent 与主 Agent 复用业务工具装配。
-- **业务分层**：DDD 洋葱架构。领域层定义实体和端口，应用层负责用例、工具与编排，基础设施层实现数据库、模型和检索适配，FastAPI 位于最外侧；`composition.py` 统一装配 API 与 worker。
-- **检索与知识**：版本化 JSONL 商品目录装入内存仓储；embedding → Qdrant → HTTP reranker，两级降级到向量排序或关键词。精确商品/SKU ID 可直接查权威目录；预算等硬约束由代码过滤。品类知识使用 Markdown + 基于 `AsyncQdrantClient` 的 [RAG 原语层](app/infrastructure/rag/components.py)（`KnowledgeBase`）。BM25/RRF Hybrid 已实现，默认关闭，尚未证明收益。
-- **上下文与记忆**：偏好经模型提炼后与向量原子持久化，通过洋葱中间件在每轮语义召回并注入独立 hint；个人 Skill 常驻元数据，正文按需加载。工具完整证据与模型决策投影分离，支持证据回查、清理和压缩；预算不足时规则回复收口。Prompt 与工具合同版本绑定会话。
+- **Agent 编排与多 Pod 状态恢复**：基于 [LangGraphAgent](app/infrastructure/langgraph_agent.py) 与 [模型/工具契约层](app/infrastructure/agent_types.py)（`BaseChatModel` + `StructuredTool`）。常规 `reply_stream` 执行使用无 checkpointer 的单轮图 `_turn_graph`，避免 `MemorySaver` 累积临时线程内存；原生 `interrupt`/`Command` 模式仍由带 `MemorySaver` 的 `graph` 支持。跨轮与多 Pod 状态经外置 `AgentState`（`SessionStore` + `session_lease` / fence / CAS）持久化，Orchestrator 已拆分为 [turn_hydration.py](app/application/agents/turn_hydration.py)（偏好、Skill 目录与候选/交易态水合）和 [turn_streaming.py](app/application/agents/turn_streaming.py)（流式消费、L4 审核与待确认提示）。MainAgent 持有业务工具直接完成简单任务；需要并行、上下文隔离或长链时经 [task_dispatch_tool.py](app/application/tools/task_dispatch_tool.py) 派发 SearchAgent/TradeAgent，并透传错误/中断态、关闭客户端、执行 L4 输出审核与商品 ID 证据核验。
+- **业务分层**：DDD 洋葱架构。领域层定义实体和端口，应用层负责用例、工具与编排，基础设施层实现数据库、模型和检索适配，FastAPI 位于最外侧；`composition.py` 统一装配 API 与 worker。内部模块映射见 [app/README.md](app/README.md)。
+- **Harness 安全护栏与运行时加固**：
+  - **权限与 HITL**：[permissions.py](app/application/agents/permissions.py) 默认启用白名单强制校验（`enforce_allowlist=True`），未列入白名单的非只读工具默认进入 `ASK` 人工确认（SearchAgent 同样受限）；支持同轮混合 `ALLOW`/`DENY`/`ASK` 拆批执行，且 [tool_confirmation.py](app/application/agents/tool_confirmation.py) 禁止对同一批待确认工具部分提交。
+  - **工具边界与循环/漂移防护**：[HarnessToolMiddleware](app/infrastructure/harness_middleware.py) 在工具边界执行调用顺序断言（[SequencingTracker](app/application/harness/assertions.py)）、参数 Schema 校验、循环检测（[LoopDetector](app/application/harness/loop_detector.py)：软预警 3 次、硬熔断 5 次、变体空搜连击 4 次拦截，支持 3 路交错循环）、L3 内容过滤（拦截伪造 `<system-reminder>` / `[harness]` 等内部标签）及目标漂移与黑名单材质检测（[DriftDetector](app/application/harness/drift_detector.py)）；Sequencing 与 Drift 状态均支持 `hydrate_from_state` / `snapshot_to_state` 跨 Pod 恢复与 LRU 上限保护。
+  - **流式 L4 输出脱敏与协议恢复**：[StreamingOutputGuard](app/infrastructure/security/output_guard.py) 在流式回复中实现零首字延迟增量脱敏（拦截密钥、`Bearer` token、数据库连接串及内部工具名，跨 chunk 暂留敏感尾串防止截断泄漏）；`ThrottledChatModel` 在瞬时错误退避期间释放并发槽位；`MODEL_RECOVERY_MODE=bounded` 可识别 `finish_reason=length` 空思考截断并自动注入续写提示。
+- **检索与知识**：版本化 JSONL 商品目录装入内存仓储；embedding → Qdrant → HTTP reranker，两级降级到向量排序或关键词。精确商品/SKU ID 可直接查权威目录；预算等硬约束由代码过滤。品类知识使用 Markdown + 基于 `AsyncQdrantClient` 的 [RAG 原语层](app/infrastructure/rag/components.py)（`KnowledgeBase`）。BM25/RRF Hybrid 与字段加权召回已实现，默认关闭，尚未证明在线收益。
+- **上下文与记忆**：偏好经模型提炼后与向量原子持久化，通过洋葱中间件在每轮语义召回并注入独立 hint；个人 Skill 常驻元数据，正文按需加载。工具完整证据与模型决策投影分离，支持证据回查、清理和压缩；预算不足时注入规则收口提示并禁用工具调用。Prompt 与工具合同版本绑定会话。
 - **模型配置与计数**：[ModelRegistry](app/infrastructure/model_registry.py) 统一读取内置目录和买家配置；会话选择、每轮执行快照、窗口及思考参数持久化。模型 `count_tokens` 接口委托 [计数适配层](app/infrastructure/model_counting.py)（默认 `langgraph_estimate`），页面圆环与容量检查共用模型身份和计数口径；回退模型独立核验容量并记录消耗。
-- **交易与可靠性**：确认、幂等操作、订单与库存由 SQLite 事务提交；会话 lease/fencing/CAS 防并发旧写。队列具备 pending 回收、死信与归档。网关并发、重试、熔断和 Harness 约束工具及模型执行。
+- **交易与可靠性**：确认、幂等操作、订单与库存由 SQLite 事务提交；会话 lease/fencing/CAS 防并发旧写，租约失效或异常时安全回滚并失效内存态。队列具备 pending 回收、死信与归档。
 - **观测与评测**：OTel/OTLP 关联 API、Agent、模型、工具，队列路径传播 Trace 上下文；Langfuse 可接收追踪与评分。独立 dev/release 数据、运行清单和门禁保留真实失败，不用单测通过代替效果达标。
 
 **两条执行路径要分清**：当前网页的 AG-UI 请求在 API 进程直接执行，运行结果写持久日志；`QUEUE_ENABLED=1` 不会把这条路径自动转交 worker。Redis 队列用于旧 `/commerce/intents` 与异步任务入口，未启用队列时旧同步入口也在 API 进程执行。AG-UI 为保留商品等结构化事实，不使用只缓存最终文本的语义回复缓存。
@@ -201,9 +208,9 @@ Token 计数通过 [计数适配层](app/infrastructure/model_counting.py) 统�
 
 发送按钮旁的圆环显示上下文窗口使用比例，点击可查看用量、手动「整理上下文」及只读「本次选购摘要」。用量是同一版本已保存会话的保守估算，包含系统提示、工具定义和对话，不含正在输入的草稿；生成中显示上轮已保存估算，完成后刷新。尚无可用统计时圆环默认显示 0%，详情明确标记「默认值 · 尚无统计」，不代表已测得零用量。它不是累计账单用量。摘要展示带原话来源的预算、收货地、商品约束及选择；修改需求直接发消息。运行中或等待工具审批时不能整理，短会话会提示无需整理。整理操作、版本和完成结果保存在服务端，刷新后可以继续查看；完整聊天和商品卡不会因整理消失。
 
-自动治理通过 `CONTEXT_STRATEGY=legacy / layered` 切换，**二轮专项验收通过，本机及示例配置启用 layered；代码缺省仍为 legacy，可随时回滚**。二轮开发集选择 `CONTEXT_PRUNING_TIMING=pressure`（成功读取后且出现压力时裁剪）；新策略先保存完整工具证据，入口只删除展示/诊断冗余；新结果至少被模型成功读取一次，且离开最近完整轮次后，才具备裁剪资格。选中商品、不同目的地/币种/数量的报价和历史价格比较受到保护。旧结果保留证据引用，按展示批次、商品位置、SKU 和字段组回查。
+自动治理通过 `CONTEXT_STRATEGY=legacy / layered` 切换，**二轮专项验收通过，本机及示例配置启用 layered；代码缺省仍为 legacy，可随时回滚**。`CONTEXT_PRUNING_TIMING` 代码缺省为 `after_use`，二轮开发集及示例/Compose 配置选定 `pressure`（成功读取后且出现压力时裁剪）；新策略先保存完整工具证据，入口只删除展示/诊断冗余；新结果至少被模型成功读取一次，且离开最近完整轮次后，才具备裁剪资格。选中商品、不同目的地/币种/数量的报价和历史价格比较受到保护。旧结果保留证据引用，按展示批次、商品位置、SKU 和字段组回查；证据库 [context_evidence.py](app/infrastructure/persistence/context_evidence.py) 采用 WAL 并发读模式，读连接不加写锁。
 
-商品软预算初值 6,000 估算 token，工作上下文目标不超过 48,000；系统提示、工具定义、消息统一计入，输出至少预留 8,192，并留模型窗口的 5%（至少 4,096）安全余量。先裁剪再摘要，不会为了达到软预算强删买家要求。长期偏好仍读取当前数据库；上下文摘要不会写成长期记忆。
+工作状态逻辑已独立至 [working_state.py](app/infrastructure/working_state.py)（策略版本 `layered-v4`，基于 `latest_user_id` 保证全量重放幂等）；`LangGraphAgent` 优先委托压缩中间件 `should_compress` 触发主动商品裁剪（覆盖 1M 等大窗口场景）；`CONTEXT_SUMMARY_MODE=preserve_prefix` 下延迟裁剪以保持精确前缀，临近窗口上限时自动回退为先裁剪再摘要。商品软预算初值 6,000 估算 token，工作上下文目标不超过 48,000；系统提示、工具定义、消息统一计入，输出至少预留 8,192，并留模型窗口的 5%（至少 4,096）安全余量。先裁剪再摘要，不会为了达到软预算强删买家要求。长期偏好仍读取当前数据库；上下文摘要不会写成长期记忆。
 
 历史实验范围：2026-09-10 二轮上下文专项包含开发108次、原主留出252次（原始BLOCK保留），另做成组网络恢复复核及36次独立完整成本复核。**35.85%** 的实际输入下降来自这36次长对话实验，包含摘要与回查消耗，不代表当前版本或生产账单的收益保证。当前修改仍需按下文的验证流程重新评测；真实 usage 缺失时标为未知，不能用估算节省替代实际收益。
 
@@ -249,6 +256,11 @@ Token 计数通过 [计数适配层](app/infrastructure/model_counting.py) 统�
 | `OTEL_EXPORTER_OTLP_ENDPOINT` 或 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | 已有 Collector 时使用；显式 OTLP 配置优先。认证头通过 `OTEL_EXPORTER_OTLP_TRACES_HEADERS` 或 `OTEL_EXPORTER_OTLP_HEADERS` 配置，格式为逗号分隔的 `名称=值`，示例见 `.env.example` |
 | `TAVILY_API_KEY` | 配置后注册 Web 搜索工具；不配不影响目录检索 |
 | `TOKEN_BUDGET_TOTAL`、`REPLY_TOKEN_BUDGET` | 默认 0；启用后限制请求预算，需根据模型与任务实际测量 |
+| `HARNESS_ENABLED`、`LOOP_REPEAT_THRESHOLD` | Harness 护栏默认开启（`1`）；循环软预警默认 `3` 次（硬熔断 5 次、变体空搜连击 4 次拦截） |
+| `OUTPUT_GUARD_ENABLED`、`DRIFT_DETECT_ENABLED` | 流式 L4 输出脱敏默认开启（`1`）；目标漂移检测默认关闭（`0`），开启后结合黑名单材质与工具轨迹观测 |
+| `CONTEXT_STRATEGY`、`CONTEXT_PRUNING_TIMING` | 代码默认 `legacy` / `after_use`，示例与 Compose 启用 `layered` / `pressure` |
+| `CONTEXT_PROMPT_LAYOUT`、`CONTEXT_SUMMARY_MODE`、`MODEL_RECOVERY_MODE`、`SKILL_CATALOG_MODE` | 候选治理与恢复开关（代码默认 `legacy_system` / `native` / `off` / `legacy`）；`MODEL_RECOVERY_MODE=bounded` 支持空思考截断与超长输入应急恢复 |
+| `AUTOMATION_WORKER_MODE` | 默认 `embedded`（随单进程后端启动）；多进程分离部署设 `external`（需 `QDRANT_URL`）；`off` 停止调度 |
 | `CONTEXT_SIZE`、`LLM_FALLBACK_CONTEXT_SIZE` | 内置主/回退模型的声明窗口；回退未单独配置时兼容沿用主值，不代表供应商保证。模型管理的合法本地档位不超过对应声明上限 |
 | `MODEL_ADMIN_BUYERS` | 逗号分隔的签名管理员身份；远端连接管理还检查来源。固定买家 ID 本身不授予管理权限 |
 | `MODEL_ALLOWED_LOCAL_HOSTS` | 显式允许自定义模型访问的本地/私有域名或 IP，逗号分隔；不是 URL，不取消元数据地址禁用规则 |
@@ -294,6 +306,8 @@ docker compose --env-file .env -f docker/docker-compose.yaml down
 ```bash
 # 基础代码回归；隔离本机 Langfuse 项目，避免把测试 Trace 导出到真实项目
 LANGFUSE_BASE_URL='' LANGFUSE_PUBLIC_KEY='' LANGFUSE_SECRET_KEY='' uv run python -m pytest -q
+# 单独运行企业级 Harness 多 Pod / 护栏 / 上下文优化专项回归
+LANGFUSE_BASE_URL='' LANGFUSE_PUBLIC_KEY='' LANGFUSE_SECRET_KEY='' uv run python -m pytest -q tests/test_enterprise_harness_e2e.py tests/test_harness_optimization.py
 npm --prefix frontend test
 npm --prefix frontend run build
 # 数据及正式评测集结构校验
@@ -305,13 +319,17 @@ uv run python -m scripts.eval.validate_datasets
 修改上下文治理、工具合同、Skill/记忆注入、缓存或预算时，使用 [Makefile](Makefile) 中的 Harness 评测入口，冻结场景见 [suite.json](eval/harness/v1/suite.json)：
 
 ```bash
+# 仅运行确定性安全契约（无需外部模型凭据）
+make eval-harness-contracts HARNESS_RUN_DIR=eval/verification/NEW_HARNESS_CONTRACTS
 # 安全契约 + 真实模型冒烟 + 源码一致性检查
 make eval-harness HARNESS_RUN_DIR=eval/verification/NEW_HARNESS_SMOKE
+# 开发集调优（不替代留出验收）
+make eval-harness-dev HARNESS_RUN_DIR=eval/verification/NEW_HARNESS_DEV
 # 冻结开发参数后，验证正式留出集及质量、成本、延迟收益门禁
 make eval-harness-release HARNESS_RUN_DIR=eval/verification/NEW_HARNESS_RELEASE
 ```
 
-两条命令均会调用外部模型，需可用凭据并产生调用费用。每次使用新输出目录，在生成的 `report.html` 中查看结果，保留原始失败和源码指纹。改造前后须在同模型、同网关、同数据集下对照；不能用单次冒烟或估算 token 下降宣称收益达标。更多档位及对照命令可用 `uv run python -m scripts.eval.harness --help` 查看。
+除 `eval-harness-contracts` 外，其余档位均会调用外部模型，需可用凭据并产生调用费用。每次使用新输出目录，在生成的 `report.html` 中查看结果，保留原始失败和源码指纹。改造前后须在同模型、同网关、同数据集下对照；不能用单次冒烟或估算 token 下降宣称收益达标。更多档位及对照命令可用 `uv run python -m scripts.eval.harness --help` 查看。
 
 | 现象 | 优先检查 |
 | --- | --- |
@@ -343,9 +361,11 @@ uv run python -m scripts.learning --db data/ag_ui_runs.db work --max-jobs 20 --w
 uv run python -m scripts.learning --db data/ag_ui_runs.db ingest --manifest eval/verification/YOUR_RUN/manifest.json
 # 输出新目录，不覆盖原报告，不上传原文
 uv run python -m scripts.learning --db data/ag_ui_runs.db report --output eval/verification/NEW_LEARNING_REPORT
+# 从运行日志只读导出脱敏坏例（失败/中断/漂移/输出审核/模型回退，自动匿名化 ID 与敏感信息）
+uv run python -m scripts.eval.export_badcases --db data/ag_ui_runs.db --output eval/verification/NEW_BADCASES.jsonl --limit 200
 ```
 
-`ingest` 同时识别旧 `execution.results` 和新版 Harness 的 `manifest.json + results.json`；未知格式明确报错。`holdout/release` 只进入诊断，不可用于提炼、SFT 或 RL。可选的合成证据输入与管理命令见 `python -m scripts.learning --help`，结构示例在 `eval/learning/v1.json`。
+`ingest` 同时识别旧 `execution.results` 和新版 Harness 的 `manifest.json + results.json`；未知格式明确报错。`holdout/release` 只进入诊断，不可用于提炼、SFT 或 RL。脱敏坏例导出脚本见 [export_badcases.py](scripts/eval/export_badcases.py)，可选的合成证据输入与管理命令见 `python -m scripts.learning --help`，结构示例在 `eval/learning/v1.json`。
 
 训练数据先由 `prepare-training` 验证人工提供的修正和冻结环境，再用 `review` 审核。没有正确答案时只保留 `diagnostic`，其 `target_output` 为空；`sft` 必须与指定 fixture 的预期输出一致；`rl_task` 保存模拟环境与预期结果，不启动采样和训练。这个精确检查不能替代人工核验 fixture 本身是否正确。审核通过后 `export` 可生成有版本的文件，后续撤回不会改写已导出的历史文件，需要重新导出并停用旧版本。
 
@@ -383,20 +403,22 @@ uv run python -m scripts.eval.run_skill_suite --mode model --profile release --o
 ## 代码与接口导航
 
 ```text
-app/domain/          领域模型与仓储、队列、会话端口
-app/application/     Agent 编排、工具、用例、Prompt、Harness
-app/infrastructure/  模型/检索/存储/缓存/队列/观测及版本库
-app/presentation/    FastAPI、AG-UI、买家工作区、确认与身份接口
-app/composition.py   依赖装配
-app/worker.py        Redis 意图消费者
-frontend/            React 页面、AG-UI 客户端与前端测试
-configs/models.yaml  当前模型迁移模板、窗口档位与计数默认配置
-knowledge/           品类知识及来源清单
-data/catalog-v3.jsonl 当前多语言样例目录；v1/v2 保留为历史评测底座
-其它 data 内容       会话、订单、偏好等运行态数据
-scripts/             冒烟、评测、版本管理、身份 token 等 CLI
-tests/、eval/        后端回归、冻结用例与验收证据
-docker/              全栈 Compose 配置
+app/domain/              领域模型与仓储、队列、会话端口
+app/application/         Agent 编排、水合/流式模块、工具、用例、Prompt、Harness
+app/infrastructure/      模型/检索/存储/工作状态/安全护栏/缓存/队列/观测及版本库
+app/presentation/        FastAPI、AG-UI、买家工作区、自动化、确认与身份接口
+app/composition.py       依赖装配
+app/worker.py            Redis 意图消费者
+app/automation_worker.py 独立自动化调度进程入口
+app/README.md            后端各层模块与主链路导航
+frontend/                React 页面、AG-UI 客户端与前端测试
+configs/models.yaml      当前模型迁移模板、窗口档位与计数默认配置
+knowledge/               品类知识及来源清单
+data/catalog-v3.jsonl    当前多语言样例目录；v1/v2 保留为历史评测底座
+其它 data 内容           会话、订单、偏好等运行态数据
+scripts/                 冒烟、评测、坏例导出、版本管理、身份 token 等 CLI
+tests/、eval/            后端回归、冻结用例与验收证据
+docker/                  全栈 Compose 配置
 ```
 
-主要 API 分组：`/commerce/ag-ui/run`、`/commerce/ag-ui/runs/*`、`/commerce/ag-ui/sessions/*`；`/commerce/skills` 与 `/commerce/my-skills`；`/commerce/preferences` 与 `/commerce/favorites`；`/commerce/confirmations/*` 与 `/commerce/orders/*`；`/commerce/models`、`/commerce/model-connections*`、`/commerce/sessions/{id}/model` 与 `/commerce/context`；兼容入口 `/commerce/intents`、`/commerce/intents/async`、`/commerce/tasks/{id}` 和 WebSocket `/commerce/events`。以运行服务的 `/docs` 查看方法、参数和身份要求。
+主要 API 分组：`/commerce/ag-ui/run`、`/commerce/ag-ui/runs/*`、`/commerce/ag-ui/sessions/*`；`/commerce/skills` 与 `/commerce/my-skills`；`/commerce/preferences` 与 `/commerce/favorites`；`/commerce/confirmations/*` 与 `/commerce/orders/*`；`/commerce/automations/*` 与 `/commerce/automation-runs/*`；`/commerce/shopping-forms*`；`/commerce/models*`、`/commerce/model-connections*`、`/commerce/sessions/{id}/model` 与 `/commerce/context*`（含 `/compact` 与 `/operations/{id}`）；`/commerce/retrieval-evaluation` 与 `/commerce/product-media`；健康检查与运维指标 `/health`、`/internal/metrics*`；兼容入口 `/commerce/intents`、`/commerce/intents/async`、`/commerce/tasks/{id}` 和 WebSocket `/commerce/events`。以运行服务的 `/docs` 查看方法、参数和身份要求。
