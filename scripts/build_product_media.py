@@ -15,24 +15,34 @@ RULES = [
  ('power-bank', ('移动电源',)), ('usb-hub', ('扩展坞', '读卡器')),
  ('lantern', ('露营灯',)), ('eye-mask', ('眼罩',)), ('passport-pouch', ('证件包',)),
  ('luggage-scale', ('行李秤', '行李称')), ('trekking-poles', ('登山杖',)),
- ('pet-carrier', ('宠物出行包', '宠物背包')),
- ('backpack', ('双肩包', '背包')), ('bottle', ('保温杯', '保温瓶', '水壶')),
- ('sleeping-bag', ('睡袋',)), ('curtain', ('遮光窗帘',)), ('storage-box', ('收纳盒',)),
- ('mug', ('陶瓷杯', '马克杯')), ('glass-container', ('玻璃饭盒', '玻璃保鲜盒')),
- ('kettle', ('手冲壶',)), ('food-bags', ('保鲜袋',)), ('desk-lamp', ('台灯',)),
+ ('pet-carrier', ('宠物出行包', '宠物背包', '宠物航空包')),
+ ('backpack', ('双肩包', '背包')), ('kettle', ('手冲壶', '手冲咖啡壶')),
+ ('bottle', ('保温杯', '保温壶', '保温瓶', '水壶')),
+ ('sleeping-bag', ('睡袋',)), ('curtain', ('遮光窗帘',)), ('storage-box', ('收纳盒', '收纳箱')),
+ ('mug', ('陶瓷杯', '马克杯')), ('glass-container', ('玻璃饭盒', '玻璃保鲜盒', '密封餐盒')),
+ ('food-bags', ('保鲜袋',)), ('desk-lamp', ('台灯',)),
  ('laptop-stand', ('笔记本支架',)), ('notebook', ('笔记本', '记事本')),
- ('pet-carrier', ('宠物出行包', '宠物背包')), ('pet-fountain', ('宠物饮水',)),
- ('baby-towel', ('婴儿浴巾',)), ('toiletry-bottles', ('分装瓶',)),
+ ('pet-fountain', ('宠物饮水',)),
+ ('baby-towel', ('婴儿浴巾', '婴儿纱布浴巾')), ('toiletry-bottles', ('分装瓶',)),
  ('hair-dryer', ('吹风机',)), ('camping-stool', ('折叠凳',)),
 ]
+
+def _resolve_media_key(record: dict) -> str | None:
+    """Lingua 多语种目录的 evaluation_family 与 FAMILIES 对齐；中文目录按主品名匹配 RULES。"""
+    family = record.get('evaluation_family')
+    if record.get('brand') == 'Lingua' and type(family) is int and 0 <= family < len(FAMILIES):
+        return FAMILIES[family]
+    # 剥离 GX-* 型号规格尾缀，防止“带收纳盒”等配件描述抢占主商品图。
+    title_head = record['title'].split(' GX-', 1)[0]
+    return next((key for key, words in RULES if any(word in title_head for word in words)), None)
+
 
 def build():
     records = [json.loads(line) for line in (ROOT / 'data/catalog-v3.jsonl').read_text().splitlines() if line.strip()]
     assets = {name: {'url': f'/products/catalog-atlas-{"a" if i < 16 else "b"}-v1.png', 'cell': i % 16, 'columns': 4, 'rows': 4} for i, name in enumerate(FAMILIES + EXTRA)}
     products, skus, missing = {}, {}, []
     for record in records:
-        family = record.get('evaluation_family')
-        key = FAMILIES[family] if type(family) is int and 0 <= family < len(FAMILIES) else next((key for key, words in RULES if any(word in record['title'] for word in words)), None)
+        key = _resolve_media_key(record)
         # 保留已有三张专属概念图；新增图库不覆盖它们。
         original = {'P1003': 'wanderlite.png', 'P1018': 'drypack.png', 'P1049': 'budgetpack.png'}.get(record['product_id'])
         if original:

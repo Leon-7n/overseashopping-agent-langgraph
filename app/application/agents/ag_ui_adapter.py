@@ -370,6 +370,8 @@ class AGUIRunAdapter:
         self._close_streams()
         self._close_skill_reads("未收到方案读取成功的结果。")
         self._close_activities("interrupted", keep_waiting=bool(self.state["toolApprovals"]))
+        if self._products.reconcile_with_reply(final_text):
+            self.state["products"] = copy.deepcopy(self._products.result["hits"])
         # 用审核后的最终回答收口；保留客户端传入的全部历史与本轮用户消息。
         self.emit(MessagesSnapshotEvent(messages=[
             *self.request.messages,

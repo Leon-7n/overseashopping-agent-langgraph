@@ -105,11 +105,11 @@ def build_product_search_tool(usecase: CatalogSearchUseCase, bus: TradeEventBus,
             sku_spec (`str | None`):
                 明确指定的规格文字，如“黑色 20L”；仅保留可售且同时满足规格和预算的 SKU。
             product_type (`str | None`):
-                明确要购买的细分类型，如“背包”“颈枕”，作为硬过滤；与一级类目分开。
+                明确要购买的已知细分类型，如“背包”“颈枕”“水壶”（含保温杯/保温壶/随行杯）“咖啡杯”，作为硬过滤；不确定时留空并用 normalized_query 检索。
             max_weight_kg (`float | None`):
                 明确重量上限，单位 kg；没有可靠重量的商品不能满足该硬约束。
             preferred_product_type (`str | None`):
-                模糊类型偏好，仅调整排序，不排除其他类型。
+                已知细分类型的模糊偏好，仅调整排序，不排除其他类型；不确定时留空。
             prefer_lightweight (`bool`):
                 仅表达轻便偏好时为 true，优先已知较轻商品；不擅自指定重量上限。
         """

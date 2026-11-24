@@ -22,7 +22,7 @@ def test_manifest_references_packaged_images_and_exact_catalog_skus():
     manifest = media_manifest()
     records = {p['product_id']: p for p in map(json.loads, (ROOT/'data/catalog-v3.jsonl').read_text().splitlines())}
     assert manifest['kind'] == 'illustration'
-    assert len(manifest['products']) == 3440
+    assert len(manifest['products']) == 3408
     for identifier, name in manifest['products'].items():
         assert identifier in records
         assert name in manifest['assets']
@@ -36,3 +36,22 @@ def test_manifest_references_packaged_images_and_exact_catalog_skus():
     assert manifest['products']['P10000'] == manifest['products']['P11000'] == 'backpack'
     assert 'P-NO-MEDIA' not in manifest['products']
     assert manifest['products']['P1003'] == 'P1003'
+
+
+def test_roamix_catalog_media_mappings_match_actual_product_titles():
+    manifest = media_manifest()
+    products = manifest['products']
+    assert products['P3241'] == 'bottle'
+    assert products['P3244'] == 'bottle'
+    assert products['P3321'] == 'glass-container'
+    assert products['P3324'] == 'glass-container'
+    assert 'P3336' not in products
+    assert 'P3342' not in products
+    assert 'P3348' not in products
+    assert products['P3112'] == 'power-bank'
+    assert products['P3016'] == 'neck-pillow'
+    assert products['P3032'] == 'suitcase'
+    assert products['P3352'] == 'kettle'
+    assert products['P3384'] == 'desk-lamp'
+    assert products['P3448'] == 'pet-carrier'
+    assert products['P3480'] == 'baby-towel'

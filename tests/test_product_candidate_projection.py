@@ -126,3 +126,112 @@ def test_errors_partial_payloads_and_other_tools_do_not_fake_search_completion()
                     {"tool": "category_insight_tool", "hits": []}):
         assert projection.apply(payload) is False
     assert projection.has_result is False and projection.result is None
+
+
+def test_parallel_ordinary_searches_reconcile_final_cards_with_reply_recommendations():
+    def card(pid: str, title: str):
+        return {"product_id": pid, "title": title, "price_major": 99.0, "currency": "CNY"}
+
+    emitted = []
+    adapter = AGUIRunAdapter(request("帮我找几款 300 元以内的随行杯或保温杯"), emitted.append)
+    adapter.start()
+    adapter.on_trade_event(TradeEvent("s", "tool.result", {
+        "tool": "product_search_tool",
+        "recall_strategy": "hybrid",
+        "result_ref": "ctx_1",
+        "hits": [
+            card("P1021", "折叠硅胶水壶"),
+            card("P3321", "密封餐盒"),
+            card("P2107", "户外保温杯 107"),
+            card("P2179", "户外保温杯 179"),
+            card("P1036", "玻璃手冲壶"),
+            card("P3241", "真空保温壶 350ml"),
+            card("P3244", "真空保温壶 500ml"),
+        ],
+    }, "now"))
+    adapter.on_trade_event(TradeEvent("s", "tool.result", {
+        "tool": "product_search_tool",
+        "recall_strategy": "hybrid",
+        "result_ref": "ctx_2",
+        "hits": [
+            card("P3321", "密封餐盒"),
+            card("P3324", "密封餐盒 600ml"),
+            card("P2107", "户外保温杯 107"),
+            card("P3336", "便携餐具勺"),
+            card("P2179", "户外保温杯 179"),
+            card("P1036", "玻璃手冲壶"),
+        ],
+    }, "now"))
+
+    final_text = (
+        "## 推荐清单\n"
+        "| 商品 | 到手价 |\n"
+        "| --- | --- |\n"
+        "| Atlas 户外保温杯 107（P2107） | ¥68.68 |\n"
+        "| Atlas 户外保温杯 179（P2179） | ¥68.67 |\n"
+        "| Roamix 真空保温壶 500ml（P3244） | ¥123.97 |\n"
+        "| Roamix 真空保温壶 350ml（P3241） | ¥99.98 |\n\n"
+        "- P2179 提醒一句：建议不当保温杯用。\n"
+        "- 折叠硅胶水壶 P1021 不保温，我不推荐；玻璃手冲壶 P1036 属桌面器具，同理略过。\n\n"
+        "## 有几款是被约束挡了\n"
+        "- P3252 超了 300 元上限。\n"
+    )
+    adapter.finish(final_text)
+
+    snapshots = [ev.snapshot for ev in emitted if ev.type == "STATE_SNAPSHOT"]
+    assert [item["product_id"] for item in snapshots[-1]["products"]] == ["P2107", "P2179", "P3244", "P3241"]
+
+
+def test_reconcile_with_reply_never_resurrects_filtered_out_or_drops_cards_without_ids():
+    def card(pid: str):
+        return {"product_id": pid, "title": f"商品 {pid}", "price_major": 88.0, "currency": "CNY"}
+
+    projection = ProductCandidateProjection("找水壶")
+    projection.apply({
+        "tool": "product_search_tool",
+        "recall_strategy": "hybrid",
+        "hits": [card("P2107"), card("P3241")],
+    })
+    projection.apply({
+        "tool": "product_search_tool",
+        "recall_strategy": "hybrid",
+        "hits": [card("P2107")],
+        "filtered_out": [{"product_id": "P3241", "reason": "超预算"}],
+    })
+    assert projection.reconcile_with_reply("推荐 P2107 和 P3241（未通过过滤）") is True
+    assert [item["product_id"] for item in projection.result["hits"]] == ["P2107"]
+
+    projection_plain = ProductCandidateProjection("找水壶")
+    projection_plain.apply({
+        "tool": "product_search_tool",
+        "recall_strategy": "hybrid",
+        "hits": [card("P2107"), card("P2179"), card("P1021"), card("P3321")],
+    })
+    assert projection_plain.reconcile_with_reply("这两款保温杯都符合你的要求。") is False
+    assert [item["product_id"] for item in projection_plain.result["hits"]] == ["P2107", "P2179", "P1021", "P3321"]
+
+    # 并行或二次补搜返回空结果时：正文未推荐 ID 保持空列表；正文推荐前次已核验 ID 则对齐展示。
+    projection_plain.apply({
+        "tool": "product_search_tool",
+        "recall_strategy": "hybrid",
+        "hits": [],
+    })
+    assert projection_plain.reconcile_with_reply("未找到符合条件的商品。") is False
+    assert projection_plain.result["hits"] == []
+
+    mixed_reply = (
+        "已排除不保温的 P1021，最推荐 P2107 和 P2179。\n\n"
+        "**被约束挡掉的商品：**\n"
+        "- P3321 不属于水壶。\n"
+    )
+    assert projection_plain.reconcile_with_reply(mixed_reply) is True
+    assert [item["product_id"] for item in projection_plain.result["hits"]] == ["P2107", "P2179"]
+
+    projection_plain.apply({
+        "tool": "product_search_tool",
+        "recall_strategy": "hybrid",
+        "hits": [],
+        "filtered_out": [{"product_id": "P2107", "reason": "超预算"}],
+    })
+    assert projection_plain.reconcile_with_reply("推荐 P2107") is False
+    assert projection_plain.result["hits"] == []

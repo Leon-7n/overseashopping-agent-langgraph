@@ -308,6 +308,8 @@ class MainAgentOrchestrator:
             with observe_run_events(collect_candidates):
                 final_text = await self._reply_with_retry(session_id, agent, inputs)
             final_text = self._guard_final_text(session_id, final_text)
+            if candidate_projection.reconcile_with_reply(final_text):
+                remember_verified_result("products", candidate_projection.result)
             await self._check_drift(session_id)
 
             self._publish_compression(session_id, agent, summary_before)
@@ -348,6 +350,8 @@ class MainAgentOrchestrator:
             if budget is not None and budget.fallback_used:
                 # SDK 的摘要工具模式可能拒绝规则文本；退出摘要流程后仍给出确定的规则结果。
                 final_text = self._guard_final_text(session_id, rule_fallback_text())
+                if candidate_projection.reconcile_with_reply(final_text):
+                    remember_verified_result("products", candidate_projection.result)
                 self._bus.publish(session_id, "final.result", {"text": final_text, "budget_fallback": True})
                 return SubmitIntentOutput(shopping_session_id=session_id, final_text=final_text)
             if intent.confirmations and agent is not None:

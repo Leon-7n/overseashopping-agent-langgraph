@@ -27,6 +27,8 @@ def product(**kwargs):
 @pytest.mark.parametrize("raw, expected", [
     ("双肩包", "背包"), (" backpack ", "背包"), ("DAYPACK", "背包"),
     ("Neck Pillow", "颈枕"), ("u型枕", "颈枕"), ("旅行装备", None),
+    ("保温杯", "水壶"), ("保温壶", "水壶"), ("随行杯", "水壶"),
+    ("Insulated Bottle", "水壶"), ("thermos", "水壶"), ("tumbler", "水壶"),
     ("未知类型", None), (None, None), (123, None),
 ])
 def test_explicit_type_uses_known_aliases_only(raw, expected):
@@ -36,6 +38,9 @@ def test_explicit_type_uses_known_aliases_only(raw, expected):
 @pytest.mark.parametrize("title, category, expected", [
     ("Trail 旅行双肩包 35L", "旅行装备", "背包"),
     ("Foldaway Daypack 25L", "旅行装备", "背包"),
+    ("Atlas 户外保温杯 107", "户外运动", "水壶"),
+    ("Roamix 真空保温壶 GX-16-2 500ml 保温6小时", "户外运动", "水壶"),
+    ("Lingua Insulated bottle — Capacity: 350 ml", "户外运动", "水壶"),
     ("旅行三件套（收纳袋+颈枕+眼罩）", "旅行装备", "旅行套装"),
     ("桑蚕丝旅行睡袋内胆", "旅行装备", "睡袋内胆"),
     ("轻便防水商品", "背包", "背包"),
@@ -134,3 +139,11 @@ def test_new_search_options_keep_existing_id_only_entry_compatible():
     assert spec.product_id == "P1001"
     assert spec.product_type is None and spec.max_weight_kg is None
     assert spec.prefer_lightweight is False
+
+
+def test_unknown_product_type_error_lists_known_types():
+    with pytest.raises(ValueError) as exc_info:
+        ProductSearchSpec(normalized_query="水杯", product_type="未知杯型")
+    msg = str(exc_info.value)
+    assert "ProductSearchSpec.product_type 必须是已知商品类型" in msg
+    assert "水壶" in msg and "背包" in msg

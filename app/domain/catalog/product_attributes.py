@@ -25,7 +25,7 @@ _TYPE_ALIASES: dict[str, tuple[str, ...]] = {
     "登山杖": ("登山杖", "trekking poles", "trekking pole", "hiking poles"),
     "睡袋": ("睡袋", "sleeping bag"),
     "睡袋内胆": ("睡袋内胆", "sleeping bag liner"),
-    "水壶": ("水壶", "水瓶", "water bottle"),
+    "水壶": ("水壶", "水瓶", "保温杯", "保温壶", "随行杯", "water bottle", "insulated bottle", "thermos", "tumbler"),
     "咖啡杯": ("咖啡杯", "马克杯", "coffee mug", "mug"),
     "茶具套装": ("茶具套装", "tea set"),
     "餐具套装": ("餐具套装", "cutlery set"),

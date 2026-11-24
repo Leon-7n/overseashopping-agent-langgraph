@@ -11,7 +11,7 @@ from typing import Optional
 import math
 import re
 
-from app.domain.catalog.product_attributes import normalize_product_type
+from app.domain.catalog.product_attributes import KNOWN_PRODUCT_TYPES, normalize_product_type
 
 
 @dataclass(frozen=True)
@@ -59,7 +59,10 @@ class ProductSearchSpec:
             if value is not None:
                 kind = normalize_product_type(value)
                 if kind is None:
-                    raise ValueError(f"ProductSearchSpec.{name} 必须是已知商品类型")
+                    known = "、".join(sorted(KNOWN_PRODUCT_TYPES))
+                    raise ValueError(
+                        f"ProductSearchSpec.{name} 必须是已知商品类型（可选：{known}；不在列表内请留空并用 normalized_query 检索）",
+                    )
                 object.__setattr__(self, name, kind)
         if self.max_weight_kg is not None:
             if isinstance(self.max_weight_kg, bool) or not isinstance(self.max_weight_kg, (int, float)) or not math.isfinite(self.max_weight_kg) or self.max_weight_kg <= 0:
