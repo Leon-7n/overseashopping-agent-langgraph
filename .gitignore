@@ -2,6 +2,8 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+# 本机环境与密钥永不进入版本库
+.env
 # 运行态数据仍忽略；评测基准商品集必须随代码版本化。
 data/*
 !data/catalog-v1.jsonl
