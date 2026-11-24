@@ -266,7 +266,7 @@ Token 计数通过 [计数适配层](app/infrastructure/model_counting.py) 统�
 | `MODEL_ALLOWED_LOCAL_HOSTS` | 显式允许自定义模型访问的本地/私有域名或 IP，逗号分隔；不是 URL，不取消元数据地址禁用规则 |
 | `MODEL_MASTER_KEY` | 可选 Fernet 主密钥，由服务端 Secret 注入；未设置时在 `DATA_DIR/.secrets/` 生成并持久保存，不可放入任何 `VITE_*` |
 | `IDENTITY_MODE`、`IDENTITY_HMAC_SECRET` | 默认 `demo` 是客户端声明身份；`hmac` 校验签名身份，密钥至少 32 字节，不等同于完整登录/SSO |
-| `PROMPT_PIN_VERSION` | 常规首次启动留空；只填写当前数据目录已导入的版本，不复制别人机器的版本 ID |
+| `PROMPT_PIN_VERSION` | 常规首次启动留空；只填写当前数据目录已导入的版本，不复制别人机器的版本 ID。本地修改工具源码后调试可显式设为 `current`（自动导入并固定当前版本，不改写默认发布记录，旧会话需新建） |
 | `API_PROXY_TARGET` | Vite 后端代理目标，改后重启 Vite；例如后端改为 8001 时设为 `http://127.0.0.1:8001` |
 | `VITE_API_BASE` | 浏览器跨域直连 API 才需要，还需配置后端 CORS；生产构建需重新 build |
 

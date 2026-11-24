@@ -244,3 +244,30 @@ def test_capability_permission_contract_participates_in_toolset_fingerprint(tmp_
     first = sha256(canonical(toolset_contract(tmp_path)))
     module.write_text('PERMISSIONS = ("read_published", "read_expired")\n')
     assert sha256(canonical(toolset_contract(tmp_path))) != first
+
+
+async def test_bootstrap_pin_current_imports_and_pins_without_mutating_deployment(env):
+    await env.registry.assign("old-session", "buyer")
+    new_contract = {"tools": {"product_search_tool": {"readonly": True, "v": 2}}, "schema": 1}
+
+    # 默认不设 pinned_version 时，仍严格拒绝静默换版本，并提示本机开发与正式发布方式
+    strict = PromptRegistry(env.path, new_contract)
+    with pytest.raises(PromptRegistryError, match="PROMPT_PIN_VERSION=current"):
+        strict.bootstrap(env.baseline_path)
+
+    # 显式设 pinned_version="current" 时，仅导入并固定本次运行版本，不修改默认部署记录
+    dev = PromptRegistry(env.path, new_contract, pinned_version="current")
+    described = dev.bootstrap(env.baseline_path)
+    resolved_id = described["effective_version"]["version_id"]
+    assert resolved_id.startswith("p-")
+    assert resolved_id != env.baseline
+    assert described["pinned_version"] == resolved_id
+    assert described["deployment_id"] == env.initial["deployment_id"]
+    assert described["baseline"] == env.baseline
+
+    # 新会话使用当前工具契约版本，旧会话仍保持 fail-closed 不静默切换
+    fresh = await dev.assign("new-session", "buyer")
+    assert fresh["version_id"] == resolved_id
+    assert fresh["variant"] == "pinned"
+    with pytest.raises(PromptRegistryError, match="工具契约"):
+        await dev.assign("old-session", "buyer")

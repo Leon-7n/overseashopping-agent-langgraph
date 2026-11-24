@@ -71,7 +71,7 @@ class PromptRegistry:
     def __init__(self, path: Path, contract: dict, *, pinned_version: str = ""):
         self.path = path
         self.contract = contract
-        self.pinned_version = pinned_version
+        self.pinned_version = pinned_version.strip()
         self.contract_hash = sha256(canonical(contract))
 
     @contextmanager
@@ -106,7 +106,11 @@ class PromptRegistry:
         if sha256(canonical(payload.get("toolset"))) != row["toolset_sha256"]:
             raise PromptRegistryError("Prompt 工具契约元数据 hash 不符，拒绝加载")
         if check_contract and row["toolset_sha256"] != self.contract_hash:
-            raise PromptContractChanged("Prompt 绑定工具契约与当前代码不一致，请重新评测发布；不能静默换版本")
+            raise PromptContractChanged(
+                "Prompt 绑定工具契约与当前代码不一致，请重新评测发布；不能静默换版本。"
+                "本地开发调试可显式设置 PROMPT_PIN_VERSION=current 启动（不修改默认发布记录，旧会话需新建），"
+                "正式发布请通过 scripts.prompt_release 评测后切换。"
+            )
         return {"version_id": version_id, "content_sha256": version_id[2:], "yaml_sha256": row["yaml_sha256"],
                 "toolset_sha256": row["toolset_sha256"], "created_at": row["created_at"], "document": payload["prompts"]}
 
@@ -130,7 +134,8 @@ class PromptRegistry:
         return deployment_id
 
     def bootstrap(self, path: Path) -> dict:
-        # 首次启动采用当前行为；之后改 YAML 只能导入候选，不能自动切生产。
+        # 首次启动采用当前行为；之后改 YAML 或工具源码只能导入候选，不能自动切生产。
+        # 显式指定 pinned_version="current" 时，仅导入并固定本次运行的版本，不改写 prompt_deployments。
         with self._transaction() as db:
             existing = db.execute("SELECT 1 FROM prompt_deployments LIMIT 1").fetchone()
         if not existing:
@@ -138,6 +143,10 @@ class PromptRegistry:
             with self._transaction() as db:
                 if db.execute("SELECT 1 FROM prompt_deployments LIMIT 1").fetchone() is None:
                     self._deploy(db, version["version_id"], None, 0, "bootstrap", "bootstrap", {"scope": "existing_behavior"})
+            if self.pinned_version == "current":
+                self.pinned_version = version["version_id"]
+        elif self.pinned_version == "current":
+            self.pinned_version = self.import_version(path)["version_id"]
         return self.describe()
 
     def describe(self) -> dict:
