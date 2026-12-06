@@ -51,7 +51,9 @@ asyncio_mode = "auto"
 [dependency-groups]
 dev = [
     "httpx>=0.28.1",
+    "hypothesis>=6.170.29",
     "pytest>=9.1.1",
     "pytest-asyncio>=1.4.0",
     "websockets>=16.1.1",
+    "z3-solver>=5.5.0.0",
 ]
