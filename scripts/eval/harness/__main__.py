@@ -90,6 +90,7 @@ def main():
     impact=commands.add_parser('impact');impact.add_argument('--base');impact.add_argument('--files',nargs='*')
     comparison=commands.add_parser('compare');comparison.add_argument('--baseline',type=Path,required=True);comparison.add_argument('--candidate',type=Path,required=True);comparison.add_argument('--output',type=Path,required=True)
     comparison.add_argument('--baseline-strategy',default='current');comparison.add_argument('--candidate-strategy',default='current')
+    wf_bench=commands.add_parser('workflow-bench');wf_bench.add_argument('--output',type=Path,required=True);wf_bench.add_argument('--live-baseline',action='store_true',help='同时用 workflow_router=None 在真实模型上跑同批场景做对照')
     args=parser.parse_args()
     try:
         if args.command=='run':
@@ -110,6 +111,11 @@ def main():
         if args.command=='verify':
             result=verify_run(args.directory,args.minimum);print(json.dumps(result,ensure_ascii=False,indent=2));return 0 if result['passed'] else 2
         if args.command=='compare':compare_runs(args.baseline,args.candidate,args.output,args.baseline_strategy,args.candidate_strategy);return 0
+        if args.command=='workflow-bench':
+            from scripts.eval.harness.workflow_routing import run_workflow_benchmark
+            summary=asyncio.run(run_workflow_benchmark(args.output,live_baseline=args.live_baseline))
+            print(json.dumps({'all_passed':summary['all_passed'],'passed_cases':summary['passed_cases'],'total_cases':summary['total_cases'],'live_comparison':summary['live_comparison'],'report':str((args.output/'report.md').resolve())},ensure_ascii=False,indent=2))
+            return 0 if summary['all_passed'] else 2
         paths=args.files
         if paths is None:
             if not args.base:raise ValueError('impact 需要 --base 或 --files')

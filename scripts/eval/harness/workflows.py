@@ -148,15 +148,27 @@ async def _run_workflow(case, settings, throttle, folder, repetition, usage_hook
         resources.push_async_callback(model.client.close)
         if model._fallback is not None:resources.push_async_callback(model._fallback.client.close)
     # 追踪子 Agent 的模型资源，场景结束全部关闭，避免长评测泄漏连接。
+    def _configure_model(model):
+        model.parameters.max_tokens = runtime['output_limit']
+        model.parameters.temperature = 0
+        model.client.timeout = runtime['request_timeout_seconds']
+        models.append(model)
+        own_model(model)
+
     for agent_factory in (search, orders):
         original = agent_factory.build
         def tracked_build(original=original):
             built = original()
-            built.model.parameters.max_tokens = runtime['output_limit']
-            built.model.parameters.temperature = 0
-            built.model.client.timeout = runtime['request_timeout_seconds']
-            models.append(built.model)
-            own_model(built.model)
+            if getattr(built, '_model_uninitialized', False) and callable(getattr(built, '_fallback_builder', None)):
+                raw_fallback = built._fallback_builder
+                def tracked_fallback(raw_fallback=raw_fallback):
+                    fallback = raw_fallback()
+                    if getattr(fallback, 'model', None) is not None:
+                        _configure_model(fallback.model)
+                    return fallback
+                built._fallback_builder = tracked_fallback
+            elif getattr(built, 'model', None) is not None:
+                _configure_model(built.model)
             return built
         agent_factory.build = tracked_build
     def build(state=None):

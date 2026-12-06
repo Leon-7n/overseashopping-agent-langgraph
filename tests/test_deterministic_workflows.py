@@ -7,6 +7,15 @@ from types import SimpleNamespace
 
 import pytest
 
+from ag_ui.core import (
+    RunAgentInput,
+    ToolCallArgsEvent,
+    ToolCallEndEvent,
+    ToolCallResultEvent,
+    ToolCallStartEvent,
+)
+
+from app.application.agents.ag_ui_adapter import AGUIRunAdapter
 from app.application.agents.orchestrator import MainAgentOrchestrator, SubmitIntentInput
 from app.application.automation import TEMPLATES, match_builtin_template_id
 from app.application.harness.assertions import SequencingTracker
@@ -579,3 +588,154 @@ async def test_short_path_compare_reports_converted_currency_sku_and_missing_id(
     assert "USD" in summary
     assert "P9999" in summary
     assert "未查到可售记录" in summary
+
+
+async def test_short_path_emits_ag_ui_tool_collapsible_cards_and_redacts_errors(trade_stack):
+    order_id = await _seed_confirmed_order(trade_stack)
+    router = ShortPathWorkflowRouter(
+        catalog_search=trade_stack.catalog_uc,
+        query_order=trade_stack.query_uc,
+        preference_store=_MemPrefs(),
+        bus=trade_stack.bus,
+        evidence_store=trade_stack.evidence,
+    )
+
+    class _ExplodingAgent:
+        name = "commerce_concierge"
+
+        def __init__(self) -> None:
+            self.state = AgentState()
+
+        def reply_stream(self, *args, **kwargs):
+            raise AssertionError("确定性短路径不应调用 MainAgent.reply_stream")
+
+    fake_agent = _ExplodingAgent()
+
+    class _SessionsStub:
+        async def get_or_create(self, session_id: str, **kwargs):
+            return fake_agent
+
+        async def persist(self, session_id: str) -> bool:
+            return True
+
+        async def invalidate(self, session_id: str) -> None:
+            pass
+
+    orchestrator = MainAgentOrchestrator(
+        _SessionsStub(),
+        trade_stack.bus,
+        _MemPrefs(),
+        evidence_store=trade_stack.evidence,
+        workflow_router=router,
+    )
+
+    def _make_adapter(run_id: str, query: str):
+        emitted: list = []
+        req = RunAgentInput.model_validate(
+            {
+                "threadId": "sess-wf",
+                "runId": run_id,
+                "state": {},
+                "messages": [{"id": f"m-{run_id}", "role": "user", "content": query}],
+                "tools": [],
+                "context": [],
+                "forwardedProps": {},
+            }
+        )
+        adapter = AGUIRunAdapter(req, emitted.append)
+        adapter.start()
+        return adapter, emitted
+
+    # 1. 成功查单：完整工具事件与白名单活动摘要
+    order_query = f"查一下订单 {order_id} 的状态"
+    adapter_ok, events_ok = _make_adapter("run-order-ok", order_query)
+    with observe_run_events(adapter_ok.on_trade_event):
+        out_ok = await orchestrator.handle_intent(
+            SubmitIntentInput("sess-wf", "buyer-wf", "zh-CN", "CNY", order_query),
+            event_observer=adapter_ok.on_agent_event,
+            use_semantic_cache=False,
+        )
+    adapter_ok.finish(out_ok.final_text)
+    assert len([e for e in events_ok if isinstance(e, ToolCallStartEvent)]) == 1
+    assert len([e for e in events_ok if isinstance(e, ToolCallArgsEvent)]) == 1
+    assert len([e for e in events_ok if isinstance(e, ToolCallEndEvent)]) == 1
+    assert len([e for e in events_ok if isinstance(e, ToolCallResultEvent)]) == 1
+    order_acts = [a for a in adapter_ok.state["activities"] if a["kind"] == "tool"]
+    assert len(order_acts) == 1
+    assert order_acts[0]["toolName"] == "query_order_tool"
+    assert order_acts[0]["status"] == "completed"
+    assert order_acts[0]["inputSummary"] == "订单操作；详情见订单卡"
+    assert order_acts[0]["resultSummary"] == "订单查询已完成。"
+
+    # 2. 查单失败：工具卡标为 error 且活动摘要不泄露异常原文
+    bad_query = "查一下订单 ORD-NOT-EXIST-999 的状态"
+    adapter_err, events_err = _make_adapter("run-order-err", bad_query)
+    with observe_run_events(adapter_err.on_trade_event):
+        out_err = await orchestrator.handle_intent(
+            SubmitIntentInput("sess-wf", "buyer-wf", "zh-CN", "CNY", bad_query),
+            event_observer=adapter_err.on_agent_event,
+            use_semantic_cache=False,
+        )
+    adapter_err.finish(out_err.final_text)
+    err_acts = [a for a in adapter_err.state["activities"] if a["kind"] == "tool"]
+    assert len(err_acts) == 1
+    assert err_acts[0]["status"] == "error"
+    assert "ORD-NOT-EXIST-999" not in err_acts[0]["resultSummary"]
+
+    # 3. 商品对比：并行发出 2 张商品检索工具折叠卡
+    cmp_query = "对比一下 P1001-S2 和 P1003-S1"
+    adapter_cmp, events_cmp = _make_adapter("run-cmp", cmp_query)
+    with observe_run_events(adapter_cmp.on_trade_event):
+        out_cmp = await orchestrator.handle_intent(
+            SubmitIntentInput("sess-wf", "buyer-wf", "zh-CN", "CNY", cmp_query),
+            event_observer=adapter_cmp.on_agent_event,
+            use_semantic_cache=False,
+        )
+    adapter_cmp.finish(out_cmp.final_text)
+    assert len([e for e in events_cmp if isinstance(e, ToolCallStartEvent)]) == 2
+    assert len([e for e in events_cmp if isinstance(e, ToolCallResultEvent)]) == 2
+    cmp_acts = [a for a in adapter_cmp.state["activities"] if a["kind"] == "tool"]
+    assert len(cmp_acts) == 2
+    assert all(a["toolName"] == "product_search_tool" and a["status"] == "completed" for a in cmp_acts)
+    assert any("P1001-S2" in (a.get("inputSummary") or "") for a in cmp_acts)
+    assert any("P1003-S1" in (a.get("inputSummary") or "") for a in cmp_acts)
+
+    # 4. 内置模板 weekly-picks：发出预算与目的地摘要卡
+    adapter_auto, events_auto = _make_adapter("run-auto", TEMPLATES[0]["prompt"])
+    with observe_run_events(adapter_auto.on_trade_event):
+        out_auto = await orchestrator.handle_intent(
+            SubmitIntentInput("sess-wf", "buyer-wf", "zh-CN", "CNY", TEMPLATES[0]["prompt"], workflow_template_id="weekly-picks"),
+            event_observer=adapter_auto.on_agent_event,
+            use_semantic_cache=False,
+        )
+    adapter_auto.finish(out_auto.final_text)
+    assert len([e for e in events_auto if isinstance(e, ToolCallStartEvent)]) == 1
+    auto_acts = [a for a in adapter_auto.state["activities"] if a["kind"] == "tool"]
+    assert len(auto_acts) == 1
+    assert "预算上限" in (auto_acts[0].get("inputSummary") or "")
+
+    # 5. 非短路径透传不得提前发射任何原生事件
+    seen_miss: list = []
+    miss = await router.try_handle(
+        intent=SubmitIntentInput("sess-wf", "buyer-wf", "zh-CN", "CNY", "帮我找一个去日本旅行的轻便双肩包"),
+        agent=fake_agent,
+        trade_state={},
+        event_observer=seen_miss.append,
+    )
+    assert miss is None
+    assert seen_miss == []
+
+
+async def test_harness_workflow_bench_and_impact_cover_deterministic_workflows(tmp_path: Path):
+    from scripts.eval.harness.contracts import affected_paths
+    from scripts.eval.harness.workflow_routing import run_workflow_benchmark
+
+    assert affected_paths(["app/application/workflows/short_path_router.py"]) == [
+        "app/application/workflows/short_path_router.py"
+    ]
+    out_dir = tmp_path / "wf-bench"
+    summary = await run_workflow_benchmark(out_dir, live_baseline=False)
+    assert summary["all_passed"] is True
+    assert summary["passed_cases"] == 7
+    assert (out_dir / "summary.json").is_file()
+    assert (out_dir / "report.md").is_file()

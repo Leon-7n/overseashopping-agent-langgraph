@@ -3,13 +3,20 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 import re
-from typing import Any, Literal, TypedDict
+from typing import Any, Callable, Literal, TypedDict
+import uuid
 
 from langgraph.graph import END, START, StateGraph
 
 from app.application.harness.assertions import SequencingTracker
 from app.application.usecases.catalog_search import CatalogSearchUseCase
 from app.application.usecases.order_usecases import QueryOrderUseCase
+from app.application.workflows._events import (
+    bind_workflow_observer,
+    emit_reply_start,
+    emit_tool_call_finished,
+    emit_tool_call_started,
+)
 from app.application.workflows.automation_workflow import (
     AutomationWorkflowRunner,
     _format_landed_suffix,
@@ -21,6 +28,7 @@ from app.application.workflows.trade_workflow import (
 )
 from app.domain.buyer.preference import PreferenceStore
 from app.domain.catalog.product_search_spec import ProductSearchSpec
+from app.infrastructure.agent_types import ToolResultState
 from app.infrastructure.budget import remember_verified_result
 from app.infrastructure.eventbus import TradeEventBus
 from app.infrastructure.persistence.context_evidence import ContextEvidenceStore
@@ -147,16 +155,34 @@ class ShortPathWorkflowRouter:
     async def _node_query_order(self, state: _OrderQueryState) -> dict[str, Any]:
         sid = state["session_id"]
         order_id = state["order_id"]
+        call_id = f"wf-order-{uuid.uuid4().hex[:12]}"
         self._bus.publish(sid, "tool.invoke", {"tool": "query_order_tool", "order_id": order_id})
+        emit_tool_call_started(
+            call_id=call_id,
+            tool_name="query_order_tool",
+            args={"order_id": order_id},
+        )
         try:
             order = await self._query_order.execute(order_id, buyer_id=state["buyer_id"])
         except Exception as err:
             self._bus.publish(sid, "tool.result", {"tool": "query_order_tool", "order_id": order_id, "error": str(err)})
+            emit_tool_call_finished(
+                call_id=call_id,
+                tool_name="query_order_tool",
+                payload={"error": str(err)},
+                state=ToolResultState.ERROR,
+            )
             return {"error": f"查询订单 {order_id} 失败：{err}"}
         if self._sequencing is not None:
             self._sequencing.record(sid, "query_order_tool")
         remember_verified_result("trade", {"orders": [order]})
         self._bus.publish(sid, "tool.result", {"tool": "query_order_tool", "order": order})
+        emit_tool_call_finished(
+            call_id=call_id,
+            tool_name="query_order_tool",
+            payload=order,
+            state=ToolResultState.SUCCESS,
+        )
         return {"order": order}
 
     @staticmethod
@@ -189,10 +215,23 @@ class ShortPathWorkflowRouter:
         identifiers = state["identifiers"]
 
         async def _lookup_one(ident: str) -> list[dict[str, Any]]:
+            call_id = f"wf-search-{uuid.uuid4().hex[:12]}"
+            id_key = "sku_id" if "-S" in ident.upper() else "product_id"
+            tool_args = {
+                id_key: ident.upper(),
+                "ship_to": state["ship_to"],
+                "target_currency": state["currency"],
+                "top_k": 1,
+            }
             self._bus.publish(
                 sid,
                 "tool.invoke",
                 {"tool": "product_search_tool", "normalized_query": ident, "ship_to": state["ship_to"]},
+            )
+            emit_tool_call_started(
+                call_id=call_id,
+                tool_name="product_search_tool",
+                args=tool_args,
             )
             spec = ProductSearchSpec(
                 normalized_query=ident,
@@ -201,7 +240,16 @@ class ShortPathWorkflowRouter:
                 target_currency=state["currency"],
                 top_k=1,
             )
-            res = await self._catalog_search.execute(spec)
+            try:
+                res = await self._catalog_search.execute(spec)
+            except Exception as err:
+                emit_tool_call_finished(
+                    call_id=call_id,
+                    tool_name="product_search_tool",
+                    payload={"error": str(err)},
+                    state=ToolResultState.ERROR,
+                )
+                raise
             payload = {
                 **res,
                 "observed_at": res.get("observed_at") or datetime.now(timezone.utc).isoformat(),
@@ -214,7 +262,28 @@ class ShortPathWorkflowRouter:
                     payload,
                 )
             self._bus.publish(sid, "tool.result", {"tool": "product_search_tool", **payload})
-            return list(payload.get("hits") or ())
+            hits = list(payload.get("hits") or ())
+            emit_tool_call_finished(
+                call_id=call_id,
+                tool_name="product_search_tool",
+                payload={
+                    "hits": [
+                        {
+                            "product_id": h.get("product_id"),
+                            "default_sku_id": h.get("default_sku_id"),
+                            "title": h.get("title"),
+                            "price_major": h.get("price_major"),
+                            "currency": h.get("currency"),
+                        }
+                        for h in hits
+                    ],
+                    "hit_count": len(hits),
+                    "recall_strategy": payload.get("recall_strategy", ""),
+                    "result_ref": payload.get("result_ref"),
+                },
+                state=ToolResultState.SUCCESS,
+            )
+            return hits
 
         results = await asyncio.gather(*(_lookup_one(ident) for ident in identifiers))
         hits = [card for batch in results for card in batch]
@@ -267,6 +336,8 @@ class ShortPathWorkflowRouter:
         intent: Any,
         agent: Any,
         trade_state: dict[str, Any],
+        event_observer: Callable[[Any], None] | None = None,
+        reply_id: str | None = None,
     ) -> str | None:
         if intent.selected_skill is not None or intent.confirmations:
             return None
@@ -285,39 +356,45 @@ class ShortPathWorkflowRouter:
             else None
         ) or {}
 
-        if kind == "automation_template":
-            return await self._automation_runner.execute(
-                template_id=params["template_id"],
-                buyer_id=intent.buyer_id,
+        with bind_workflow_observer(event_observer):
+            emit_reply_start(
                 session_id=intent.shopping_session_id,
-                locale=intent.locale,
-                currency=intent.currency,
-                working=working,
-                trade_state=trade_state,
+                reply_id=reply_id or uuid.uuid4().hex,
+                name=getattr(agent, "name", "commerce_concierge"),
             )
+            if kind == "automation_template":
+                return await self._automation_runner.execute(
+                    template_id=params["template_id"],
+                    buyer_id=intent.buyer_id,
+                    session_id=intent.shopping_session_id,
+                    locale=intent.locale,
+                    currency=intent.currency,
+                    working=working,
+                    trade_state=trade_state,
+                )
 
-        if kind == "order_query":
-            state = await self._order_graph.ainvoke(
+            if kind == "order_query":
+                state = await self._order_graph.ainvoke(
+                    {
+                        "buyer_id": intent.buyer_id,
+                        "session_id": intent.shopping_session_id,
+                        "order_id": params["order_id"],
+                    }
+                )
+                return state.get("summary") or None
+
+            _, ship_to, _ = _read_working_budget_and_destination(
+                working,
+                default_currency=intent.currency,
+            )
+            state = await self._compare_graph.ainvoke(
                 {
                     "buyer_id": intent.buyer_id,
                     "session_id": intent.shopping_session_id,
-                    "order_id": params["order_id"],
+                    "locale": intent.locale,
+                    "currency": intent.currency,
+                    "ship_to": ship_to,
+                    "identifiers": params["identifiers"],
                 }
             )
             return state.get("summary") or None
-
-        _, ship_to, _ = _read_working_budget_and_destination(
-            working,
-            default_currency=intent.currency,
-        )
-        state = await self._compare_graph.ainvoke(
-            {
-                "buyer_id": intent.buyer_id,
-                "session_id": intent.shopping_session_id,
-                "locale": intent.locale,
-                "currency": intent.currency,
-                "ship_to": ship_to,
-                "identifiers": params["identifiers"],
-            }
-        )
-        return state.get("summary") or None

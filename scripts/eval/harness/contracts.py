@@ -14,6 +14,7 @@ SCHEMA_VERSION = 'harness-eval-v1'
 POLICY_FIELDS = {'context_summary_mode', 'model_recovery_mode', 'skill_catalog_mode', 'context_strategy', 'context_pruning_timing', 'context_product_tokens',
                  'context_target_tokens', 'context_prompt_layout', 'context_state_mode', 'context_lookup_mode', 'context_prune_low_ratio', 'context_compact_result_rules', 'prompt_cache_mode', 'prompt_cache_policy'}
 WATCHED = ('app/application/agents/', 'app/application/harness/', 'app/application/memory/',
+           'app/application/workflows/', 'tests/test_deterministic_workflows',
            'app/domain/learning.py', 'app/application/learning.py', 'app/infrastructure/learning',
            'app/infrastructure/strategy_extractor.py', 'app/infrastructure/ag_ui_journal.py',
            'tests/test_learning', 'scripts/learning.py', 'eval/learning/',

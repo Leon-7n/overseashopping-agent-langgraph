@@ -180,12 +180,14 @@ class MainAgentOrchestrator:
         agent: Any,
         intent: SubmitIntentInput,
         final_text: str,
+        *,
+        reply_id: str | None = None,
     ) -> None:
         agent.state.context.append(UserMsg(intent.buyer_id, intent.raw_query))
         assistant_msg = AssistantMsg(agent.name, [TextBlock(text=final_text)])
         agent.state.context.append(assistant_msg)
         observer = self._native_observer.get()
-        reply_id = uuid.uuid4().hex
+        reply_id = reply_id or uuid.uuid4().hex
         block_id = uuid.uuid4().hex
         if observer is not None:
             observer(TextBlockStartEvent(reply_id=reply_id, block_id=block_id))
@@ -334,15 +336,24 @@ class MainAgentOrchestrator:
                 return SubmitIntentOutput(shopping_session_id=session_id, final_text=final_text)
 
             if self._workflow_router is not None:
+                workflow_reply_id = uuid.uuid4().hex
                 with observe_run_events(collect_candidates):
                     routed_text = await self._workflow_router.try_handle(
                         intent=intent,
                         agent=agent,
                         trade_state=trade_state,
+                        event_observer=self._native_observer.get(),
+                        reply_id=workflow_reply_id,
                     )
                 if routed_text is not None:
                     final_text = self._guard_final_text(session_id, routed_text)
-                    self._emit_workflow_reply(session_id, agent, intent, final_text)
+                    self._emit_workflow_reply(
+                        session_id,
+                        agent,
+                        intent,
+                        final_text,
+                        reply_id=workflow_reply_id,
+                    )
                     if candidate_projection.reconcile_with_reply(final_text):
                         remember_verified_result("products", candidate_projection.result)
                     self._bus.publish(session_id, "final.result", {"text": final_text})

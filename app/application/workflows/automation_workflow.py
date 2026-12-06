@@ -4,16 +4,22 @@ import asyncio
 from datetime import datetime, timezone
 import logging
 from typing import Any, Literal, TypedDict
+import uuid
 
 from langgraph.graph import END, START, StateGraph
 
 from app.application.harness.assertions import SequencingTracker
 from app.application.memory.preference_selector import material_exclusion_tags
 from app.application.usecases.catalog_search import CatalogSearchUseCase
+from app.application.workflows._events import (
+    emit_tool_call_finished,
+    emit_tool_call_started,
+)
 from app.application.workflows.trade_workflow import _PRODUCT_OR_SKU_RE as _ID_RE
 from app.domain.buyer.preference import PreferenceStore
 from app.domain.catalog.money import SUPPORTED_CURRENCIES
 from app.domain.catalog.product_search_spec import ProductSearchSpec
+from app.infrastructure.agent_types import ToolResultState
 from app.infrastructure.eventbus import TradeEventBus
 from app.infrastructure.persistence.context_evidence import ContextEvidenceStore
 
@@ -257,7 +263,32 @@ class AutomationWorkflowRunner:
             prefer_lightweight=True,
             excluded_material_tags=state.get("excluded_materials", ()),
         )
-        result = await self._catalog_search.execute(spec)
+        call_id = f"wf-picks-{uuid.uuid4().hex[:12]}"
+        self._bus.publish(
+            state["session_id"],
+            "tool.invoke",
+            {"tool": "product_search_tool", "normalized_query": spec.normalized_query, "ship_to": ship_to},
+        )
+        emit_tool_call_started(
+            call_id=call_id,
+            tool_name="product_search_tool",
+            args={
+                "ship_to": ship_to,
+                "target_currency": target_currency,
+                "price_max_major": price_max,
+                "top_k": 8,
+            },
+        )
+        try:
+            result = await self._catalog_search.execute(spec)
+        except Exception as err:
+            emit_tool_call_finished(
+                call_id=call_id,
+                tool_name="product_search_tool",
+                payload={"error": str(err)},
+                state=ToolResultState.ERROR,
+            )
+            raise
         excluded_ids = {str(x).upper() for x in (working.get("excluded") or ())}
         raw_hits = list(result.get("hits") or ())
         hits = [
@@ -267,7 +298,27 @@ class AutomationWorkflowRunner:
             and str(h.get("default_sku_id", "")).upper() not in excluded_ids
         ]
         filtered_result = {**result, "hits": hits, "hit_count": len(hits)}
-        await self._publish_search_result(state["buyer_id"], state["session_id"], filtered_result)
+        published = await self._publish_search_result(state["buyer_id"], state["session_id"], filtered_result)
+        emit_tool_call_finished(
+            call_id=call_id,
+            tool_name="product_search_tool",
+            payload={
+                "hits": [
+                    {
+                        "product_id": h.get("product_id"),
+                        "default_sku_id": h.get("default_sku_id"),
+                        "title": h.get("title"),
+                        "price_major": h.get("price_major"),
+                        "currency": h.get("currency"),
+                    }
+                    for h in hits
+                ],
+                "hit_count": len(hits),
+                "recall_strategy": published.get("recall_strategy", ""),
+                "result_ref": published.get("result_ref"),
+            },
+            state=ToolResultState.SUCCESS,
+        )
         if not hits:
             excl_note = (
                 f"（已排除材质：{', '.join(spec.excluded_material_tags)}）"
@@ -304,6 +355,23 @@ class AutomationWorkflowRunner:
         locale = state.get("locale", "zh-CN")
 
         async def _lookup(identifier: str) -> list[dict[str, Any]]:
+            call_id = f"wf-cmp-{uuid.uuid4().hex[:12]}"
+            id_key = "sku_id" if "-S" in identifier.upper() else "product_id"
+            self._bus.publish(
+                state["session_id"],
+                "tool.invoke",
+                {"tool": "product_search_tool", "normalized_query": identifier, "ship_to": ship_to},
+            )
+            emit_tool_call_started(
+                call_id=call_id,
+                tool_name="product_search_tool",
+                args={
+                    id_key: identifier.upper(),
+                    "ship_to": ship_to,
+                    "target_currency": currency,
+                    "top_k": 1,
+                },
+            )
             spec = ProductSearchSpec(
                 normalized_query=identifier,
                 ship_to=ship_to,
@@ -311,8 +379,37 @@ class AutomationWorkflowRunner:
                 target_currency=currency,
                 top_k=1,
             )
-            res = await self._catalog_search.execute(spec)
-            return list(res.get("hits") or ())
+            try:
+                res = await self._catalog_search.execute(spec)
+            except Exception as err:
+                emit_tool_call_finished(
+                    call_id=call_id,
+                    tool_name="product_search_tool",
+                    payload={"error": str(err)},
+                    state=ToolResultState.ERROR,
+                )
+                raise
+            found = list(res.get("hits") or ())
+            emit_tool_call_finished(
+                call_id=call_id,
+                tool_name="product_search_tool",
+                payload={
+                    "hits": [
+                        {
+                            "product_id": h.get("product_id"),
+                            "default_sku_id": h.get("default_sku_id"),
+                            "title": h.get("title"),
+                            "price_major": h.get("price_major"),
+                            "currency": h.get("currency"),
+                        }
+                        for h in found
+                    ],
+                    "hit_count": len(found),
+                    "recall_strategy": res.get("recall_strategy", ""),
+                },
+                state=ToolResultState.SUCCESS,
+            )
+            return found
 
         batches = await asyncio.gather(*(_lookup(ident) for ident in target_ids))
         refreshed: list[dict[str, Any]] = [hit for batch in batches for hit in batch]

@@ -175,7 +175,8 @@
     "tests/test_model_runtime_counting.py",
     "tests/test_model_selection_runtime.py",
     "tests/test_model_workspace.py",
-    "tests/test_model_connection_identity.py"
+    "tests/test_model_connection_identity.py",
+    "tests/test_deterministic_workflows.py"
   ],
   "runtime": {
     "concurrency": 1,
