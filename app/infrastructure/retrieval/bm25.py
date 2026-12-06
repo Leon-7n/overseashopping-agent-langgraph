@@ -1,6 +1,7 @@
 """应用层 BM25：Unicode 词项、完整型号、汉字/假名二元词项。"""
 from __future__ import annotations
-from collections import Counter
+from collections import Counter, OrderedDict
+from dataclasses import dataclass
 from functools import lru_cache
 import math
 import re
@@ -48,33 +49,85 @@ def _document_terms(text, tokenizer):
     return Counter(words), Counter(_subwords(words))
 
 
-def _field_scores(query_terms, documents, *, k1, b):
-    lengths = [sum(doc.values()) for doc in documents]
-    average = sum(lengths) / max(1, len(documents))
-    frequencies = Counter(term for doc in documents for term in doc)
-    scored = []
-    for document, length in zip(documents, lengths):
-        score = 0.0
-        for term in query_terms:
-            frequency = document[term]
-            if not frequency:
-                continue
-            idf = math.log(1 + (len(documents) - frequencies[term] + .5) / (frequencies[term] + .5))
-            score += idf * frequency * (k1 + 1) / (frequency + k1 * (1-b + b*length/max(average, 1)))
-        scored.append(score)
-    return scored
+@dataclass(frozen=True, slots=True)
+class _FieldIndex:
+    postings: dict[str, tuple[tuple[int, int], ...]]
+    lengths: tuple[int, ...]
+    average: float
+    doc_count: int
+
+
+_INDEX_CACHE: OrderedDict[tuple[tuple[str, ...], int], tuple[_FieldIndex, _FieldIndex]] = OrderedDict()
+_INDEX_CACHE_MAX = 64
+
+
+def _build_field_index(documents: list[Counter]) -> _FieldIndex:
+    doc_count = len(documents)
+    lengths = tuple(sum(doc.values()) for doc in documents)
+    average = sum(lengths) / max(1, doc_count)
+    raw_postings: dict[str, list[tuple[int, int]]] = {}
+    for idx, doc in enumerate(documents):
+        for term, freq in doc.items():
+            raw_postings.setdefault(term, []).append((idx, freq))
+    postings = {term: tuple(entries) for term, entries in raw_postings.items()}
+    return _FieldIndex(postings=postings, lengths=lengths, average=average, doc_count=doc_count)
+
+
+def _get_corpus_indices(texts: tuple[str, ...], tokenizer) -> tuple[_FieldIndex, _FieldIndex]:
+    key = (texts, id(tokenizer))
+    cached = _INDEX_CACHE.get(key)
+    if cached is not None:
+        _INDEX_CACHE.move_to_end(key)
+        return cached
+    fields = [_document_terms(text, tokenizer) for text in texts]
+    pair = (
+        _build_field_index([f[0] for f in fields]),
+        _build_field_index([f[1] for f in fields]),
+    )
+    _INDEX_CACHE[key] = pair
+    while len(_INDEX_CACHE) > _INDEX_CACHE_MAX:
+        _INDEX_CACHE.popitem(last=False)
+    return pair
+
+
+def _score_index(query_terms, index: _FieldIndex, *, k1: float, b: float) -> list[float]:
+    scores = [0.0] * index.doc_count
+    if not query_terms or index.doc_count == 0:
+        return scores
+    avg = max(index.average, 1.0)
+    lengths = index.lengths
+    n = index.doc_count
+    postings = index.postings
+    k1_plus_1 = k1 + 1.0
+    one_minus_b = 1.0 - b
+    for term in query_terms:
+        entries = postings.get(term)
+        if not entries:
+            continue
+        df = len(entries)
+        idf = math.log(1.0 + (n - df + 0.5) / (df + 0.5))
+        idf_k1 = idf * k1_plus_1
+        for doc_idx, frequency in entries:
+            scores[doc_idx] += idf_k1 * frequency / (frequency + k1 * (one_minus_b + b * lengths[doc_idx] / avg))
+    return scores
 
 
 def bm25_rank(query: str, products: list, *, k1: float = 1.2, b: float = .75,
               subword_weight: float = .25) -> list[tuple[float, object]]:
     if not math.isfinite(subword_weight) or subword_weight < 0:
         raise ValueError("子词权重必须为有限非负数")
-    fields = [_document_terms(p.searchable_text(), terms) for p in products]
+    if not products:
+        return []
+    texts = tuple(p.searchable_text() for p in products)
+    word_index, subword_index = _get_corpus_indices(texts, terms)
     query_words = set(terms(query))
-    word_scores = _field_scores(query_words, [f[0] for f in fields], k1=k1, b=b)
+    word_scores = _score_index(query_words, word_index, k1=k1, b=b)
     query_subwords = set(_subwords(query_words))
-    subword_scores = (_field_scores(query_subwords, [f[1] for f in fields], k1=k1, b=b)
-                      if subword_weight and query_subwords else [0.] * len(products))
+    subword_scores = (
+        _score_index(query_subwords, subword_index, k1=k1, b=b)
+        if subword_weight and query_subwords
+        else [0.0] * len(products)
+    )
     # 按查询扩展数量归一化，避免长单词产生大量子词后压过完整词项。
     scale = subword_weight / max(1, len(query_subwords) / max(1, len(query_words)))
     scored = [(whole + scale * subword, product)
@@ -108,6 +161,8 @@ def field_weighted_bm25_rank(
             or type(subword_weight) not in (int, float) or not math.isfinite(subword_weight)
             or subword_weight < 0):
         raise ValueError("BM25 参数须满足 k1>0、0<=b<=1、子词权重非负，且均为有限数")
+    if not products:
+        return []
     query_words = sorted(set(terms(query)))
     query_subwords = sorted(set(_subwords(query_words)))
     scale = subword_weight / max(1, len(query_subwords) / max(1, len(query_words)))
@@ -117,11 +172,13 @@ def field_weighted_bm25_rank(
         weight = weights.get(name, 0)
         if weight == 0:
             continue
-        fields = [_document_terms(document.get(name, ""), terms) for document in documents]
-        word_scores = _field_scores(query_words, [field[0] for field in fields], k1=k1, b=b)
+        field_texts = tuple(document.get(name, "") for document in documents)
+        word_index, subword_index = _get_corpus_indices(field_texts, terms)
+        word_scores = _score_index(query_words, word_index, k1=k1, b=b)
         subword_scores = (
-            _field_scores(query_subwords, [field[1] for field in fields], k1=k1, b=b)
-            if scale and query_subwords else [0.0] * len(products)
+            _score_index(query_subwords, subword_index, k1=k1, b=b)
+            if scale and query_subwords
+            else [0.0] * len(products)
         )
         for index, (whole, subword) in enumerate(zip(word_scores, subword_scores)):
             scores[index] += weight * (whole + scale * subword)

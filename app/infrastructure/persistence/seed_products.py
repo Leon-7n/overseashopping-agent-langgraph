@@ -433,13 +433,68 @@ def _product_from_record(record: dict) -> Product:
     )
 
 
+_SEED_CACHE_KEY: tuple[str, int, int] | None = None
+_SEED_TEMPLATE: tuple[Product, ...] = ()
+
+
+def _clone_sku(template: Sku) -> Sku:
+    clone = object.__new__(Sku)
+    clone.sku_id = template.sku_id
+    clone.spec = template.spec
+    clone.price = template.price
+    clone.stock = template.stock
+    return clone
+
+
+def _clone_product(template: Product) -> Product:
+    clone = object.__new__(Product)
+    clone.product_id = template.product_id
+    clone.title = template.title
+    clone.brand = template.brand
+    clone.category = template.category
+    clone.origin_country = template.origin_country
+    clone.description = template.description
+    clone.highlights = list(template.highlights)
+    clone.ships_to = list(template.ships_to)
+    clone.skus = [_clone_sku(s) for s in template.skus]
+    clone.source_platform = template.source_platform
+    clone.external_product_id = template.external_product_id
+    clone.canonical_product_id = template.canonical_product_id
+    clone.material_tags = list(template.material_tags)
+    clone.weight_kg = template.weight_kg
+    clone.dimensions_cm = dict(template.dimensions_cm) if template.dimensions_cm else {}
+    clone.tax_category = template.tax_category
+    clone.rating_summary = dict(template.rating_summary) if template.rating_summary is not None else None
+    clone.updated_at = template.updated_at
+    clone.source_language = template.source_language
+    clone.source_locale = template.source_locale
+    clone.localized_category = template.localized_category
+    clone.localized_material = template.localized_material
+    clone.data_provenance = template.data_provenance
+    clone.product_type = template.product_type
+    clone.model_spec = dict(template.model_spec) if isinstance(template.model_spec, dict) else template.model_spec
+    cached = getattr(template, "_searchable_cache", None)
+    if cached is not None:
+        clone._searchable_cache = cached
+    return clone
+
+
 def build_seed_products() -> list[Product]:
     """加载版本化评测商品集；缺失时明确失败，避免悄悄退回过小的旧种子。"""
+    global _SEED_CACHE_KEY, _SEED_TEMPLATE
     if not _CATALOG_FIXTURE.exists():
         raise RuntimeError(f"商品评测数据集不存在：{_CATALOG_FIXTURE}")
-    records = [
-        json.loads(line)
-        for line in _CATALOG_FIXTURE.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    return [_product_from_record(record) for record in records]
+    stat = _CATALOG_FIXTURE.stat()
+    cache_key = (str(_CATALOG_FIXTURE), stat.st_mtime_ns, stat.st_size)
+    if _SEED_CACHE_KEY != cache_key:
+        records = [
+            json.loads(line)
+            for line in _CATALOG_FIXTURE.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        templates = tuple(_product_from_record(record) for record in records)
+        for product in templates:
+            product.searchable_text()
+        _SEED_TEMPLATE = templates
+        _SEED_CACHE_KEY = cache_key
+    return [_clone_product(template) for template in _SEED_TEMPLATE]

@@ -254,16 +254,3 @@ def _standard_public(standard: dict[str, Any]) -> dict[str, Any]:
         if isinstance(standard.get(key), list):
             result[key] = [value[:3000] for value in standard[key][:32] if isinstance(value, str)]
     return result
-
-
-def build_preview_app() -> FastAPI:
-    """仅用于本机仪表盘预览，不执行完整业务服务的生命周期。"""
-    api = FastAPI(title="Globex 检索评测只读预览")
-    api.state.retrieval_evaluation_preview = True
-    register_retrieval_evaluation_routes(api)
-
-    @api.get("/health")
-    async def preview_health() -> dict[str, str]:
-        return {"status": "ok", "mode": "retrieval-evaluation-preview", "business_services": "not_started"}
-
-    return api

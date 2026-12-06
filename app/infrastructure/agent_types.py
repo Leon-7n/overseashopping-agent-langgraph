@@ -348,13 +348,6 @@ class Msg(BaseModel):
     def append_usage(self, usage: Usage) -> None:
         self.usages.append(usage)
 
-    def to_langchain(self) -> BaseMessage:
-        return msg_to_lc_message(self)
-
-    @classmethod
-    def from_langchain(cls, message: BaseMessage) -> "Msg":
-        return lc_message_to_msg(message)
-
 
 class UserMsg(Msg):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -390,36 +383,6 @@ class SystemMsg(Msg):
         kwargs.setdefault("name", "system")
         kwargs["role"] = "system"
         super().__init__(**kwargs)
-
-
-def msg_to_lc_message(msg: Msg) -> BaseMessage:
-    """将 Globex Msg 无损转换为 LangChain BaseMessage。"""
-    text = msg.get_text_content()
-    tool_calls = [
-        {
-            "id": block.id,
-            "name": block.name,
-            "args": json.loads(block.input) if isinstance(block.input, str) and block.input.strip().startswith("{") else (
-                block.input if isinstance(block.input, dict) else {"raw": block.input}
-            ),
-        }
-        for block in msg.content
-        if isinstance(block, ToolCallBlock)
-    ]
-    tool_results = [block for block in msg.content if isinstance(block, ToolResultBlock)]
-    if msg.role == "system":
-        return SystemMessage(content=text, id=msg.id, name=msg.name or None)
-    if tool_results:
-        first = tool_results[0]
-        output = (
-            first.output
-            if isinstance(first.output, str)
-            else "".join(part.text for part in first.output if isinstance(part, TextBlock))
-        )
-        return ToolMessage(content=output, tool_call_id=first.id, name=first.name or None, id=msg.id)
-    if msg.role == "assistant":
-        return AIMessage(content=text, tool_calls=tool_calls, id=msg.id, name=msg.name or None)
-    return HumanMessage(content=text, id=msg.id, name=msg.name or None)
 
 
 def lc_message_to_msg(lc_msg: BaseMessage) -> Msg:
@@ -668,10 +631,29 @@ def _annotation_to_json_schema(annotation: Any) -> dict[str, Any]:
     return dict(mapping.get(annotation, {"type": "string"}))
 
 
+_CALLABLE_SCHEMA_CACHE: dict[tuple[Any, ...], tuple[str, dict[str, Any]]] = {}
+
+
 def _schema_from_callable(
     func: Callable[..., Any],
     input_schema: type[BaseModel] | dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
+    cache_key: tuple[Any, ...] | None = None
+    if input_schema is None and hasattr(func, "__code__"):
+        ann = getattr(func, "__annotations__", None)
+        try:
+            cache_key = (
+                func.__code__,
+                getattr(func, "__doc__", None),
+                getattr(func, "__defaults__", None),
+                tuple(sorted(ann.items())) if isinstance(ann, dict) else None,
+            )
+            cached = _CALLABLE_SCHEMA_CACHE.get(cache_key)
+            if cached is not None:
+                return cached[0], copy.deepcopy(cached[1])
+        except TypeError:
+            cache_key = None
+
     doc = docstring_parser.parse(inspect.getdoc(func) or "")
     description_parts = [p for p in (doc.short_description, doc.long_description) if p]
     description = "\n\n".join(description_parts).strip() or func.__name__
@@ -706,11 +688,14 @@ def _schema_from_callable(
                 prop_schema["default"] = param.default
         properties[param_name] = prop_schema
 
-    return description, {
+    schema = {
         "type": "object",
         "properties": properties,
         "required": required,
     }
+    if cache_key is not None and len(_CALLABLE_SCHEMA_CACHE) < 256:
+        _CALLABLE_SCHEMA_CACHE[cache_key] = (description, copy.deepcopy(schema))
+    return description, schema
 
 
 def _coerce_tool_chunk(value: Any) -> ToolChunk:
@@ -910,9 +895,6 @@ class Toolkit:
 
     async def get_tool_schemas(self) -> list[dict[str, Any]]:
         return [entry.tool.json_schema for entry in self.tools.values()]
-
-    def as_langchain_tools(self) -> list[StructuredTool]:
-        return [entry.tool.as_langchain_tool() for entry in self.tools.values()]
 
 
 # ---- 任务管理内置工具（状态挂在 AgentState.tasks_context） ----
@@ -1257,12 +1239,6 @@ class UserConfirmResultEvent(AgentEvent):
     type: str = "USER_CONFIRM_RESULT"
     reply_id: str = ""
     confirm_results: list[ConfirmResult] = Field(default_factory=list)
-
-
-class RequireExternalExecutionEvent(AgentEvent):
-    type: str = "REQUIRE_EXTERNAL_EXECUTION"
-    reply_id: str = ""
-    tool_calls: list[ToolCallBlock] = Field(default_factory=list)
 
 
 # ---- Agent 中间件与可观测 / 预算控制 ----

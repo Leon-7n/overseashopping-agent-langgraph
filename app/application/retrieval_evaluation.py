@@ -34,11 +34,6 @@ def standard_fingerprint(standard: dict) -> str:
                                     separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
-def load_baseline_definition(path: str | Path) -> dict:
-    value = json.loads(Path(path).read_text(encoding="utf-8"))
-    return validate_baseline_definition(value)
-
-
 def validate_baseline_definition(value: dict) -> dict:
     if value.get("protocol") != PROTOCOL or value.get("status") != "frozen":
         raise ValueError("不是有效的冻结基线定义")

@@ -2,6 +2,7 @@
 """保守的商品类型规范化：宽泛类目、描述中的用途词都不能充当商品事实。"""
 from __future__ import annotations
 
+from functools import lru_cache
 import re
 import unicodedata
 
@@ -46,28 +47,43 @@ def _normalized(value: str) -> str:
 
 
 _ALIASES = {_normalized(alias): kind for kind, aliases in _TYPE_ALIASES.items() for alias in aliases}
+_ASCII_ALIAS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (re.compile(r"(?<![a-z0-9])" + re.escape(alias) + r"(?![a-z0-9])"), kind)
+    for alias, kind in _ALIASES.items()
+    if alias.isascii()
+)
+_NON_ASCII_ALIASES: tuple[tuple[str, str], ...] = tuple(
+    (alias, kind)
+    for alias, kind in _ALIASES.items()
+    if not alias.isascii()
+)
+_ACCESSORY_RE = re.compile(
+    r"(?:背包|双肩包).*?(?:挂件|挂饰|配件|防雨罩|保护罩)|(?:背包|双肩包)扣|(?:颈枕|枕头).*?(?:替换套|枕套)|(?:颈枕|枕头)套|(?:backpack|pillow).*?\b(?:covers?|accessor\w*)\b"
+)
 KNOWN_PRODUCT_TYPES = frozenset(_TYPE_ALIASES)
+
+
+@lru_cache(maxsize=2048)
+def _normalize_product_type_str(value: str) -> str | None:
+    return _ALIASES.get(_normalized(value))
 
 
 def normalize_product_type(value: object) -> str | None:
     """只规范化明确且已知的类型/别名；未知类型不被猜成最近的已知类型。"""
-    return _ALIASES.get(_normalized(value)) if isinstance(value, str) else None
+    return _normalize_product_type_str(value) if isinstance(value, str) else None
 
 
-def _contains_alias(text: str, alias: str) -> bool:
-    # 英文按词边界匹配，避免把 chargerette 等字符串判成充电器。
-    if alias.isascii():
-        return re.search(r"(?<![a-z0-9])" + re.escape(alias) + r"(?![a-z0-9])", text) is not None
-    return alias in text
-
-
+@lru_cache(maxsize=8192)
 def infer_product_type(title: str, category: str = "") -> str | None:
     """仅根据标题或细分类目推断；冲突/配件/宽泛类目返回未知。"""
     text = _normalized(title)
     # 描述不会传入此函数。配件标题即使出现主商品名也不能认作主商品。
-    if re.search(r"(?:背包|双肩包).*?(?:挂件|挂饰|配件|防雨罩|保护罩)|(?:背包|双肩包)扣|(?:颈枕|枕头).*?(?:替换套|枕套)|(?:颈枕|枕头)套|(?:backpack|pillow).*?\b(?:covers?|accessor\w*)\b", text):
+    if _ACCESSORY_RE.search(text):
         return None
-    matches = {kind for alias, kind in _ALIASES.items() if _contains_alias(text, alias)}
+    matches: set[str] = {kind for alias, kind in _NON_ASCII_ALIASES if alias in text}
+    for pattern, kind in _ASCII_ALIAS_PATTERNS:
+        if kind not in matches and pattern.search(text) is not None:
+            matches.add(kind)
     # 一个明确的套装名优先于标题括号中的组成件名称。
     if "旅行套装" in matches:
         return "旅行套装"
@@ -78,4 +94,4 @@ def infer_product_type(title: str, category: str = "") -> str | None:
     if matches:
         return None
     # category 必须完整匹配类型别名，“旅行装备”等一级类目不会命中。
-    return normalize_product_type(category)
+    return _normalize_product_type_str(category) if category else None

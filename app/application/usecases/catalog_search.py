@@ -19,6 +19,7 @@
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import logging
 import asyncio
 import re
@@ -128,15 +129,22 @@ class ProductCard:
         return card
 
 
-def tokenize(text: str) -> set[str]:
-    """极简分词：空格切词 + 中文连续段落的 2-gram（关键词降级召回用）。"""
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+@lru_cache(maxsize=8192)
+def _tokenize_frozen(text: str) -> frozenset[str]:
     terms: set[str] = set()
     for chunk in text.lower().split():
         terms.add(chunk)
-        # 对含 CJK 的 chunk 补 2-gram，缓解中文无空格问题
-        if any("\u4e00" <= ch <= "\u9fff" for ch in chunk) and len(chunk) >= 2:
+        if len(chunk) >= 2 and _CJK_CHAR_RE.search(chunk) is not None:
             terms.update(chunk[i : i + 2] for i in range(len(chunk) - 1))
-    return terms
+    return frozenset(terms)
+
+
+def tokenize(text: str) -> set[str]:
+    """极简分词：空格切词 + 中文连续段落的 2-gram（关键词降级召回用）。"""
+    return set(_tokenize_frozen(text))
 
 
 class CatalogSearchUseCase:
@@ -171,6 +179,8 @@ class CatalogSearchUseCase:
                 raise ValueError("相关性阈值必须绑定实际评分类型，不能跨模型或 RRF 分数复用")
         self._min_relevance_score = min_relevance_score
         self._relevance_score_kind = relevance_score_kind
+        self._kw_index_key: tuple[str, ...] | None = None
+        self._kw_postings: dict[str, tuple[int, ...]] = {}
         self._fusion_weights = (hybrid_lexical_weight, hybrid_vector_weight)
         reciprocal_rank_fusion([], [], weights=self._fusion_weights)
         if type(recall_candidates) is not int or not 8 <= recall_candidates <= 256:
@@ -297,7 +307,8 @@ class CatalogSearchUseCase:
     async def _execute_hybrid(self, spec: ProductSearchSpec) -> dict:
         # 两路共享同一份权威目录快照；过滤资格不依赖向量库的陈旧价格或库存。
         products = await self._product_repo.list_all()
-        permitted = [p.product_id for p in products if self._reject_reason(p, spec) is None]
+        reject_reasons = {p.product_id: self._reject_reason(p, spec) for p in products}
+        permitted = [p.product_id for p in products if reject_reasons[p.product_id] is None]
         diagnostics = {"filter_mode": "adaptive_post_filter", "eligible_products": len(permitted),
                        "lexical_weight": self._fusion_weights[0], "vector_weight": self._fusion_weights[1],
                        "candidate_limit": max(self._recall_candidates, spec.top_k * 4),
@@ -323,7 +334,7 @@ class CatalogSearchUseCase:
                         diagnostics["filter_mode"] = "authoritative_ids"
                         ranked = sorted(((h.score, by_id[h.product_id]) for h in hits if h.product_id in by_id),
                                         key=lambda pair: (-pair[0], pair[1].product_id))
-                        unique = {p.canonical_product_id or p.product_id for _, p in ranked if self._reject_reason(p, spec) is None}
+                        unique = {p.canonical_product_id or p.product_id for _, p in ranked if reject_reasons.get(p.product_id) is None}
                         if len(unique) >= spec.top_k or len(hits) < top_n or top_n >= 256:
                             return ranked
                         top_n = min(256, top_n * 2)
@@ -337,7 +348,7 @@ class CatalogSearchUseCase:
         def eligible(ranking):
             result = []
             for score, product in ranking:
-                reason = self._reject_reason(product, spec)
+                reason = reject_reasons.get(product.product_id)
                 if reason is None:
                     result.append((score, product))
                 elif len(rejected) < _FILTERED_OUT_LIMIT:
@@ -395,17 +406,24 @@ class CatalogSearchUseCase:
             return "out_of_stock"
         if spec.category and product.category != spec.category:
             return "category_mismatch"
-        if spec.product_type and product.effective_product_type != spec.product_type:
-            return "product_type_unknown" if product.effective_product_type is None else "product_type_mismatch"
+        if spec.product_type:
+            ptype = product.effective_product_type
+            if ptype != spec.product_type:
+                return "product_type_unknown" if ptype is None else "product_type_mismatch"
         if spec.max_weight_kg is not None:
-            if product.known_weight_kg is None:
+            weight = product.known_weight_kg
+            if weight is None:
                 return "weight_unknown"
-            if product.known_weight_kg > spec.max_weight_kg:
+            if weight > spec.max_weight_kg:
                 return "over_weight_limit"
-        if set(product.material_tags) & set(spec.excluded_material_tags):
-            return "material_excluded"
-        if set(spec.required_material_tags) - set(product.material_tags):
-            return "material_required_missing"
+        if spec.excluded_material_tags:
+            for tag in spec.excluded_material_tags:
+                if tag in product.material_tags:
+                    return "material_excluded"
+        if spec.required_material_tags:
+            for tag in spec.required_material_tags:
+                if tag not in product.material_tags:
+                    return "material_required_missing"
         if spec.ship_to and spec.ship_to not in product.ships_to:
             return "ship_to_unavailable"
         if spec.sku_spec and not self._matching_skus(product, spec, primary):
@@ -520,24 +538,49 @@ class CatalogSearchUseCase:
 
     # ---- 兜底：关键词召回 ----
 
+    def _get_keyword_postings(self, products: list[Product]) -> dict[str, tuple[int, ...]]:
+        texts = tuple(p.searchable_text() for p in products)
+        if self._kw_index_key == texts:
+            return self._kw_postings
+        raw: dict[str, list[int]] = {}
+        for idx, text in enumerate(texts):
+            for term in _tokenize_frozen(text):
+                raw.setdefault(term, []).append(idx)
+        self._kw_postings = {term: tuple(indices) for term, indices in raw.items()}
+        self._kw_index_key = texts
+        return self._kw_postings
+
     async def _keyword_recall(self, spec: ProductSearchSpec) -> list[tuple[float, Product]]:
-        query_terms = tokenize(spec.normalized_query)
-        candidates: list[tuple[float, Product]] = []
-        for product in await self._product_repo.list_all():
-            score = self._keyword_score(query_terms, product, spec)
-            if score > 0:
-                candidates.append((score, product))
-        candidates.sort(key=lambda pair: pair[0], reverse=True)
-        return candidates
+        query_terms = _tokenize_frozen(spec.normalized_query)
+        if not query_terms:
+            return []
+        products = await self._product_repo.list_all()
+        postings = self._get_keyword_postings(products)
+        counts: dict[int, int] = {}
+        for term in query_terms:
+            doc_indices = postings.get(term)
+            if not doc_indices:
+                continue
+            for idx in doc_indices:
+                counts[idx] = counts.get(idx, 0) + 1
+        category = spec.category
+        candidates: list[tuple[float, int, Product]] = []
+        for idx, matched_count in counts.items():
+            product = products[idx]
+            score = float(matched_count)
+            if category and category in product.category:
+                score += 3.0
+            candidates.append((score, idx, product))
+        candidates.sort(key=lambda item: (-item[0], item[1]))
+        return [(score, product) for score, _, product in candidates]
 
     @staticmethod
     def _keyword_score(query_terms: set[str], product: Product, spec: ProductSearchSpec) -> float:
-        doc_terms = tokenize(product.searchable_text())
+        doc_terms = _tokenize_frozen(product.searchable_text())
         matched = query_terms & doc_terms
         if not matched:
             return 0.0
         score = float(len(matched))
-        # 品类槽位命中加权，让"槽位过滤"优于全文命中
         if spec.category and spec.category in product.category:
             score += 3.0
         return score

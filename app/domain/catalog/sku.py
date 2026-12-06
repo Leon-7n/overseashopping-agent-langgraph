@@ -26,13 +26,3 @@ class Sku:
 
     def has_stock(self, quantity: int) -> bool:
         return self.stock >= quantity
-
-    def deduct_stock(self, quantity: int) -> None:
-        if not self.has_stock(quantity):
-            raise ValueError(f"Sku 库存不足：{self.sku_id}，剩余 {self.stock}，需要 {quantity}")
-        self.stock -= quantity
-
-    def restore_stock(self, quantity: int) -> None:
-        if quantity < 0:
-            raise ValueError("restore_stock.quantity 必须非负")
-        self.stock += quantity

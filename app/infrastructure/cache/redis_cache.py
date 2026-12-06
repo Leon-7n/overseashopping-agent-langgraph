@@ -110,25 +110,6 @@ class RedisCache:
             logger.warning("Redis SETNX 失败，放行本次请求：%s（%s）", key, err)
             return True
 
-    async def zadd_and_count(self, key: str, member: str, now: float, window_seconds: float) -> int:
-        """滑动窗口计数：清理过期成员后加入本次，返回窗口内当前数量。
-
-        用于跨进程限流（模块三多 worker 时替代进程内信号量）。
-        """
-        if self._client is None:
-            return 0
-        try:
-            async with self._client.pipeline(transaction=True) as pipe:
-                pipe.zremrangebyscore(key, 0, now - window_seconds)
-                pipe.zadd(key, {member: now})
-                pipe.zcard(key)
-                pipe.expire(key, int(window_seconds) + 1)
-                results = await pipe.execute()
-            return int(results[2])
-        except Exception as err:  # noqa: BLE001
-            logger.warning("Redis 滑窗计数失败，按不限流处理：%s（%s）", key, err)
-            return 0
-
     async def close(self) -> None:
         if self._client is None:
             return

@@ -177,9 +177,15 @@ class LangGraphAgent:
         self._compress_context_middlewares = [m for m in self.middlewares if _has_override(m, "on_compress_context")]
 
         self._read_hashes: dict[str, str] = {}
-        builder = self._build_graph_builder()
-        self._turn_graph: CompiledStateGraph = builder.compile()
-        self.graph: CompiledStateGraph = builder.compile(checkpointer=self.checkpointer)
+        self._graph_builder = self._build_graph_builder()
+        self._turn_graph: CompiledStateGraph = self._graph_builder.compile()
+        self._checked_graph: CompiledStateGraph | None = None
+
+    @property
+    def graph(self) -> CompiledStateGraph:
+        if self._checked_graph is None:
+            self._checked_graph = self._graph_builder.compile(checkpointer=self.checkpointer)
+        return self._checked_graph
 
     @property
     def _system_prompt(self) -> str:

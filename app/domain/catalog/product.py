@@ -100,15 +100,36 @@ class Product:
         return next((sku for sku in self.skus if sku.stock > 0), self.primary_sku())
 
     def has_available_sku(self) -> bool:
-        return any(sku.stock > 0 for sku in self.skus)
+        for sku in self.skus:
+            if sku.stock > 0:
+                return True
+        return False
 
     def find_sku(self, sku_id: str) -> Optional[Sku]:
-        return next((s for s in self.skus if s.sku_id == sku_id), None)
+        for sku in self.skus:
+            if sku.sku_id == sku_id:
+                return sku
+        return None
 
     def searchable_text(self) -> str:
         """召回用的可检索文本：标题 + 品牌 + 品类 + 描述 + 亮点。"""
+        key = (
+            self.title,
+            self.brand,
+            self.category,
+            self.localized_category,
+            self.origin_country,
+            self.description,
+            self.localized_material,
+            self.tax_category,
+            tuple(self.highlights),
+            tuple(self.material_tags),
+        )
+        cached = getattr(self, "_searchable_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
         highlight_text = " ".join(f"{h.label} {h.detail}" for h in self.highlights)
-        return " ".join(
+        text = " ".join(
             [
                 self.title, self.brand, self.localized_category or self.category,
                 self.origin_country, self.description, highlight_text,
@@ -116,3 +137,5 @@ class Product:
                 self.localized_category or self.tax_category,
             ],
         )
+        self._searchable_cache = (key, text)
+        return text

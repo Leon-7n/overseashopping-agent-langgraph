@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from typing import Literal, Protocol
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -40,10 +40,6 @@ class Reflection(BaseModel):
     outcome: Literal["supported_success", "failure", "insufficient_evidence"]
     reason: str = Field(min_length=1, max_length=1000)
     strategy: StrategyDraft | None
-
-
-class StrategyExtractor(Protocol):
-    async def extract(self, evidence: dict) -> tuple[Reflection, list[dict]]: ...
 
 
 def validate_strategy(draft: dict, evidence: dict) -> dict:

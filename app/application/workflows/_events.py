@@ -31,10 +31,6 @@ def bind_workflow_observer(observer: Callable[[Any], None] | None) -> Iterator[N
         _WORKFLOW_OBSERVER.reset(token)
 
 
-def current_workflow_observer() -> Callable[[Any], None] | None:
-    return _WORKFLOW_OBSERVER.get()
-
-
 def emit_reply_start(*, session_id: str, reply_id: str, name: str) -> None:
     observer = _WORKFLOW_OBSERVER.get()
     if observer is None:
