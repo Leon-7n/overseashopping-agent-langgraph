@@ -27,6 +27,8 @@ async def resolve_session_snapshot(registry, buyer, binding, state=None, *, allo
 
 async def close_agent_model(agent):
     """工厂副本及被替换的模型客户端及时释放，不影响其它会话。"""
+    if getattr(agent, '_model_uninitialized', False):
+        return
     models, seen = [getattr(agent, 'model', None)], set()
     while models:
         model = models.pop()

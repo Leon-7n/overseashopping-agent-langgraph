@@ -29,7 +29,18 @@ from dataclasses import dataclass
 from contextvars import ContextVar
 from typing import Any, Awaitable, Callable, Optional
 
-from app.infrastructure.agent_types import Msg, UserConfirmResultEvent
+from app.infrastructure.agent_types import (
+    AssistantMsg,
+    Msg,
+    ReplyEndEvent,
+    ReplyFinishedReason,
+    TextBlock,
+    TextBlockDeltaEvent,
+    TextBlockEndEvent,
+    TextBlockStartEvent,
+    UserConfirmResultEvent,
+    UserMsg,
+)
 from app.infrastructure.context_governance import ContextCapacityError
 from app.infrastructure.langgraph_agent import Agent
 from app.infrastructure.model_recovery import IncompleteModelResponse
@@ -86,6 +97,7 @@ class SubmitIntentInput:
     selected_skill: SelectedSkill | None = None
     confirmations: tuple[dict, ...] = ()
     model_override: dict | None = None  # 仅后台可信入口可提供，HTTP 不解析此字段。
+    workflow_template_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -115,7 +127,9 @@ class MainAgentOrchestrator:
         session_lease_factory: Callable[..., Any] | None = None,
         trade_state_provider: Callable[[str, str], Awaitable[dict]] | None = None,
         evidence_store: Any = None,
+        workflow_router: Any = None,
     ) -> None:
+        self._workflow_router = workflow_router
         self._evidence_store = evidence_store
         self._trade_state_provider = trade_state_provider
         self._session_lease_factory = session_lease_factory
@@ -159,6 +173,34 @@ class MainAgentOrchestrator:
         if buyer_id and personal is not None:
             result["skills"] = [*await asyncio.to_thread(personal.list, buyer_id), *result["skills"]]
         return result
+
+    def _emit_workflow_reply(
+        self,
+        session_id: str,
+        agent: Any,
+        intent: SubmitIntentInput,
+        final_text: str,
+    ) -> None:
+        agent.state.context.append(UserMsg(intent.buyer_id, intent.raw_query))
+        assistant_msg = AssistantMsg(agent.name, [TextBlock(text=final_text)])
+        agent.state.context.append(assistant_msg)
+        observer = self._native_observer.get()
+        reply_id = uuid.uuid4().hex
+        block_id = uuid.uuid4().hex
+        if observer is not None:
+            observer(TextBlockStartEvent(reply_id=reply_id, block_id=block_id))
+            if final_text:
+                observer(TextBlockDeltaEvent(reply_id=reply_id, block_id=block_id, delta=final_text))
+            observer(TextBlockEndEvent(reply_id=reply_id, block_id=block_id, text=final_text))
+            observer(
+                ReplyEndEvent(
+                    reply_id=reply_id,
+                    finished_reason=ReplyFinishedReason.STOP,
+                    final_msg=assistant_msg,
+                )
+            )
+        if final_text:
+            self._bus.publish(session_id, "token.delta", {"name": agent.name, "token": final_text})
 
     def _guard_final_text(self, session_id: str, text: str) -> str:
         """L4 输出审核：最终回复推给买家前脱敏内部信息。
@@ -290,6 +332,21 @@ class MainAgentOrchestrator:
                 final_text = self._guard_final_text(session_id, cached)
                 self._bus.publish(session_id, "final.result", {"text": final_text})
                 return SubmitIntentOutput(shopping_session_id=session_id, final_text=final_text)
+
+            if self._workflow_router is not None:
+                with observe_run_events(collect_candidates):
+                    routed_text = await self._workflow_router.try_handle(
+                        intent=intent,
+                        agent=agent,
+                        trade_state=trade_state,
+                    )
+                if routed_text is not None:
+                    final_text = self._guard_final_text(session_id, routed_text)
+                    self._emit_workflow_reply(session_id, agent, intent, final_text)
+                    if candidate_projection.reconcile_with_reply(final_text):
+                        remember_verified_result("products", candidate_projection.result)
+                    self._bus.publish(session_id, "final.result", {"text": final_text})
+                    return SubmitIntentOutput(shopping_session_id=session_id, final_text=final_text)
 
             inputs = await hydrate_turn_inputs(
                 agent=agent,

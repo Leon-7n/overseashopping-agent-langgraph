@@ -358,6 +358,15 @@ async def build_container() -> Container:
         shopping_form_store=ShoppingFormStore(settings.data_dir / "shopping_forms.db"),
     )
     sessions = SessionRegistry(main_factory, session_store, enforce_owner=settings.session_owner_binding, prompt_registry=prompt_registry, model_registry=model_registry)
+    from app.application.workflows import ShortPathWorkflowRouter
+    workflow_router = ShortPathWorkflowRouter(
+        catalog_search=catalog_search,
+        query_order=query_order,
+        preference_store=preference_store,
+        bus=bus,
+        evidence_store=search_factory.evidence_store,
+        sequencing_tracker=sequencing_tracker,
+    )
     orchestrator = MainAgentOrchestrator(
         sessions, bus, preference_store, conversation_store, semantic_cache,
         output_guard_enabled=settings.output_guard_enabled,
@@ -371,6 +380,7 @@ async def build_container() -> Container:
         session_lease_factory=task_queue.session_lease if task_queue is not None else None,
         evidence_store=search_factory.evidence_store,
         trade_state_provider=confirmations.agent_state,
+        workflow_router=workflow_router,
     )
 
     from app.application.agents.context_service import ContextService

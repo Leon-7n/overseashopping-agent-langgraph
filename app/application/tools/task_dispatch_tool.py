@@ -171,7 +171,7 @@ def build_task_dispatch_tool(
                     reply = await worker.reply(inputs)
                     output = reply.get_text_content() or ""
         finally:
-            if getattr(worker, "model", None) is not None:
+            if not getattr(worker, "_model_uninitialized", False) and getattr(worker, "model", None) is not None:
                 await close_agent_model(worker)
 
         _, output = audit_output(output)

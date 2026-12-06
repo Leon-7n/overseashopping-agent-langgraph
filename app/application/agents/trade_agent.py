@@ -38,6 +38,7 @@ from app.infrastructure.settings import Settings
 from app.infrastructure.tracing import build_agent_middlewares
 from app.application.harness.assertions import SequencingTracker
 from app.application.harness.loop_detector import LoopDetector
+from app.application.workflows.trade_workflow import TradeWorkflowRunner
 from app.infrastructure.harness_middleware import HarnessToolMiddleware
 
 
@@ -93,7 +94,7 @@ class TradeAgentFactory:
             ),
         ]
 
-    def build(self) -> Agent:
+    def _build_fallback_agent(self) -> Agent:
         prompts = load_prompts()["sub_agents"]["trade"]
         return allow_business_tools(
             ContextAwareAgent(
@@ -108,4 +109,12 @@ class TradeAgentFactory:
                 ),
                 react_config=ReActConfig(max_iters=6),
             ),
+        )
+
+    def build(self) -> TradeWorkflowRunner:
+        prompts = load_prompts()["sub_agents"]["trade"]
+        return TradeWorkflowRunner(
+            name=prompts["name"],
+            tools=list(self.build_tools()),
+            fallback_builder=self._build_fallback_agent,
         )

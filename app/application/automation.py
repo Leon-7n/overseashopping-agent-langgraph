@@ -43,6 +43,13 @@ TEMPLATES = [
 ]
 
 
+_TEMPLATE_ID_BY_PROMPT = {item["prompt"].strip(): item["id"] for item in TEMPLATES}
+
+
+def match_builtin_template_id(prompt: str) -> str | None:
+    return _TEMPLATE_ID_BY_PROMPT.get((prompt or "").strip())
+
+
 class AutomationService:
     def __init__(self, store, runtime, registry, session_store):
         self.store, self.runtime, self.registry, self.sessions = (
@@ -133,6 +140,7 @@ class AutomationService:
                     "forwardedProps": props,
                 }
             )
+            template_id = None if value.skill else match_builtin_template_id(value.prompt)
             intent = SubmitIntentInput(
                 row["session_id"],
                 row["buyer_id"],
@@ -143,6 +151,7 @@ class AutomationService:
                 if value.skill
                 else None,
                 model_override=snapshot,
+                workflow_template_id=template_id,
             )
             await self.runtime.start(body, intent, automation_ticket=attempt)
         except asyncio.CancelledError:
