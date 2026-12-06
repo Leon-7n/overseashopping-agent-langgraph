@@ -20,8 +20,9 @@ app/
 │   │   │                                 单轮偏好/Skill/上下文水合、流式消费与 L4 输出审核
 │   │   ├── main_agent.py                 MainAgentFactory、SessionRegistry：Agent 构建与会话恢复
 │   │   ├── search_agent.py / trade_agent.py
-│   │   │                                 按需构建检索、交易子 Agent
-│   │   └── ag_ui_adapter.py              将 Agent 和交易事件转换为 AG-UI 事件
+│   │   │                                 按需构建检索子 Agent 与交易工作流（含懒加载回退子代理）
+│   │   └── ag_ui_adapter.py              将 Agent、短路径工作流和交易事件转换为 AG-UI 事件
+│   ├── workflows/                         TradeWorkflowRunner、AutomationWorkflowRunner、ShortPathWorkflowRouter 与 AG-UI 事件透传
 │   ├── usecases/                          CatalogSearchUseCase、ConfirmationService、订单用例
 │   ├── tools/                             商品检索、偏好、订单、任务派发等 Agent 工具
 │   ├── memory/                            BuyerMemoryMiddleware：偏好注入；PreferenceSelector：后备选择策略
@@ -48,9 +49,8 @@ app/
 │   │                                     Redis Stream 队列、跨进程事件与运行日志
 │   ├── context_*.py / working_state.py / security/ / harness_middleware.py
 │   │                                     分层上下文治理、工作状态、流式 L4 脱敏与工具护栏
-│   ├── tracing.py / operational_metrics.py
-│   │                                     追踪与运行指标
-│   └── commerce/                          本机商家沙箱协议适配
+│   └── tracing.py / operational_metrics.py
+│                                         追踪与运行指标
 ├── composition.py                         Container / build_container：集中装配上述依赖
 ├── worker.py                              可选 Redis 队列消费者入口
 └── automation_worker.py                   独立自动化工作进程入口
@@ -59,9 +59,9 @@ app/
 ## 主链路如何穿过各层
 
 1. 网页通过 `POST /commerce/ag-ui/run` 进入 [`presentation/ag_ui.py`](presentation/ag_ui.py)；[`presentation/server.py`](presentation/server.py) 创建 FastAPI 应用并在生命周期中调用 [`composition.py`](composition.py) 装配依赖。
-2. [`application/agents/orchestrator.py`](application/agents/orchestrator.py) 恢复会话并水合偏好、Skill 目录与 Harness（Sequencing/Drift）状态，结合身份、模型、提示词和交易事实执行本轮选购；[`application/agents/main_agent.py`](application/agents/main_agent.py) 的工厂构建 [`LangGraphAgent`](infrastructure/langgraph_agent.py)（常规流式执行走无 checkpointer 的 `_turn_graph`，跨 Pod 状态由外置 `AgentState` 持久化），必要时通过工具派发检索或交易子 Agent。`MainAgent`、`SearchAgent` 和 `TradeAgent` 是运行角色，不是同名自定义类。
-3. Agent 工具调用 [`application/usecases/catalog_search.py`](application/usecases/catalog_search.py) 等用例。用例使用 [`domain/`](domain/) 的业务对象和端口，由 [`infrastructure/`](infrastructure/) 提供商品仓、Embedding、Qdrant、可选精排及持久化实现。检索候选仍经过代码中的预算、国家等硬条件过滤。
-4. 订单与取消工具只准备确认；实际变更由买家确认入口和交易存储执行。详情可看 [`application/usecases/order_usecases.py`](application/usecases/order_usecases.py)、[`application/usecases/confirmation_service.py`](application/usecases/confirmation_service.py) 和 [`presentation/confirmations.py`](presentation/confirmations.py)。本项目处理本地意向订单，`infrastructure/commerce/` 是本机沙箱适配。
+2. [`application/agents/orchestrator.py`](application/agents/orchestrator.py) 恢复会话并水合偏好、Skill 目录与 Harness（Sequencing/Drift）状态；命中高频确定性短路径或内置定时模板时由 [`application/workflows/short_path_router.py`](application/workflows/short_path_router.py) 零模型执行并实时发射 AG-UI 工具卡事件，其余复杂导购交由 [`application/agents/main_agent.py`](application/agents/main_agent.py) 构建的 [`LangGraphAgent`](infrastructure/langgraph_agent.py)（常规流式执行走无 checkpointer 的 `_turn_graph`，`graph` 懒加载编译，跨 Pod 状态由外置 `AgentState` 持久化），必要时通过工具派发检索子 Agent 或 [`TradeWorkflowRunner`](application/workflows/trade_workflow.py)。`MainAgent`、`SearchAgent` 和 `TradeAgent` 是运行角色，不是同名自定义类。
+3. Agent 工具与确定性工作流共用 [`application/usecases/catalog_search.py`](application/usecases/catalog_search.py) 等用例。用例使用 [`domain/`](domain/) 的业务对象和端口，由 [`infrastructure/`](infrastructure/) 提供商品仓、Embedding、Qdrant、可选精排及持久化实现。检索候选仍经过代码中的预算、国家等硬条件过滤。
+4. 订单与取消工具只准备确认；实际变更由买家确认入口和交易存储执行。详情可看 [`application/usecases/order_usecases.py`](application/usecases/order_usecases.py)、[`application/usecases/confirmation_service.py`](application/usecases/confirmation_service.py) 和 [`presentation/confirmations.py`](presentation/confirmations.py)。本项目处理本地意向订单，不包含外部支付/商家沙箱。
 
 ## 容易混淆的边界
 

@@ -148,6 +148,8 @@ flowchart TD
     UI["React 页面：对话、商品卡、Skill、偏好、自动化"] --> Client["官方 AG-UI Client"]
     Client -->|"POST + SSE / 游标重连"| API["FastAPI AG-UI 路由与持久运行日志"]
     API --> Orchestrator["Orchestrator：水合/租约/快照/流式消费"]
+    Orchestrator -->|"高频短路径 / 内置定时模板"| Workflow["确定性 LangGraph Workflow（零 LLM + AG-UI 工具卡）"]
+    Workflow --> Tools
     Orchestrator --> Guard["Harness 护栏与流式 L4 输出脱敏"]
     Guard --> Main["MainAgent 总调度（_turn_graph / HITL）"]
     UI --> Models["模型选择与管理 API"]
@@ -155,7 +157,7 @@ flowchart TD
     Registry --> ModelDB[("SQLite 模型配置 / 独立主密钥")]
     Registry -->|"每轮冻结模型快照"| Orchestrator
     Main --> Tools["检索、品类知识、偏好、交易工具"]
-    Main -->|"task_dispatch 按需派发 + L4/证据核验"| Sub["SearchAgent / TradeAgent"]
+    Main -->|"task_dispatch 按需派发 + L4/证据核验"| Sub["SearchAgent / TradeWorkflowRunner"]
     Sub --> Tools
     Tools --> Search["Embedding → Qdrant → Reranker"]
     Tools --> DB[("SQLite：会话/AgentState/偏好/确认/订单/Skill")]
@@ -169,13 +171,16 @@ flowchart TD
 ```
 
 - **前端与传输**：React 18、TypeScript、Vite；官方 `@ag-ui/client/core 0.0.59` 对接后端 `ag-ui-protocol 0.1.22`。组件消费结构化商品和确认数据，不从模型 Markdown 猜测价格、库存或订单状态。
-- **Agent 编排与多 Pod 状态恢复**：基于 [LangGraphAgent](app/infrastructure/langgraph_agent.py) 与 [模型/工具契约层](app/infrastructure/agent_types.py)（`BaseChatModel` + `StructuredTool`）。常规 `reply_stream` 执行使用无 checkpointer 的单轮图 `_turn_graph`，避免 `MemorySaver` 累积临时线程内存；原生 `interrupt`/`Command` 模式仍由带 `MemorySaver` 的 `graph` 支持。跨轮与多 Pod 状态经外置 `AgentState`（`SessionStore` + `session_lease` / fence / CAS）持久化，Orchestrator 已拆分为 [turn_hydration.py](app/application/agents/turn_hydration.py)（偏好、Skill 目录与候选/交易态水合）和 [turn_streaming.py](app/application/agents/turn_streaming.py)（流式消费、L4 审核与待确认提示）。MainAgent 持有业务工具直接完成简单任务；需要并行、上下文隔离或长链时经 [task_dispatch_tool.py](app/application/tools/task_dispatch_tool.py) 派发 SearchAgent/TradeAgent，并透传错误/中断态、关闭客户端、执行 L4 输出审核与商品 ID 证据核验。
-- **业务分层**：DDD 洋葱架构。领域层定义实体和端口，应用层负责用例、工具与编排，基础设施层实现数据库、模型和检索适配，FastAPI 位于最外侧；`composition.py` 统一装配 API 与 worker。内部模块映射见 [app/README.md](app/README.md)。
+- **Agent 编排、确定性 Workflow 与混合路由**：基于 [LangGraphAgent](app/infrastructure/langgraph_agent.py) 与 [模型/工具契约层](app/infrastructure/agent_types.py)（`BaseChatModel` + `StructuredTool`）。常规 `reply_stream` 执行使用无 checkpointer 的单轮图 `_turn_graph`（`graph` 改为懒加载，避免每次实例化重复编译），跨轮与多 Pod 状态经外置 `AgentState`（`SessionStore` + `session_lease` / fence / CAS）持久化，Orchestrator 拆分为 [turn_hydration.py](app/application/agents/turn_hydration.py) 与 [turn_streaming.py](app/application/agents/turn_streaming.py)。针对流程固定、零容错或高重复路径，新增 [app/application/workflows/](app/application/workflows/) 确定性 LangGraph `StateGraph` 工作流包：
+  - **[TradeWorkflowRunner](app/application/workflows/trade_workflow.py)**：接管 `TradeAgent`，查单、强制先查后取消、结构化下单均零模型调用并复用原审批卡与护栏中间件，仅在自然语言槽位不完整或含否定/疑问时懒加载回退到有界子代理。
+  - **[AutomationWorkflowRunner](app/application/workflows/automation_workflow.py)**：接管内置定时模板（`weekly-picks`、`compare`、`review`），复用 `material_exclusion_tags` 与目标币种折算核验，不代为下单。
+  - **[ShortPathWorkflowRouter](app/application/workflows/short_path_router.py)**：在 `MainAgentOrchestrator` 入口保守分流单订单状态查询、2–3 件明确商品 ID 对比及内置模板；经 [\_events.py](app/application/workflows/_events.py) 实时发射原生 `TOOL_CALL_*` / `TOOL_RESULT_*` 事件，由 `AGUIRunAdapter` 投影为标准工具折叠卡与白名单摘要；凡含混合意图、关税/重量/物流/地址、写操作或自定义 Skill 一律放行给 `MainAgent`。
+- **业务分层**：DDD 洋葱架构。领域层定义实体和端口，应用层负责用例、工具、确定性工作流与编排，基础设施层实现数据库、模型和检索适配，FastAPI 位于最外侧；`composition.py` 统一装配 API 与 worker。内部模块映射见 [app/README.md](app/README.md)。
 - **Harness 安全护栏与运行时加固**：
   - **权限与 HITL**：[permissions.py](app/application/agents/permissions.py) 默认启用白名单强制校验（`enforce_allowlist=True`），未列入白名单的非只读工具默认进入 `ASK` 人工确认（SearchAgent 同样受限）；支持同轮混合 `ALLOW`/`DENY`/`ASK` 拆批执行，且 [tool_confirmation.py](app/application/agents/tool_confirmation.py) 禁止对同一批待确认工具部分提交。
   - **工具边界与循环/漂移防护**：[HarnessToolMiddleware](app/infrastructure/harness_middleware.py) 在工具边界执行调用顺序断言（[SequencingTracker](app/application/harness/assertions.py)）、参数 Schema 校验、循环检测（[LoopDetector](app/application/harness/loop_detector.py)：软预警 3 次、硬熔断 5 次、变体空搜连击 4 次拦截，支持 3 路交错循环）、L3 内容过滤（拦截伪造 `<system-reminder>` / `[harness]` 等内部标签）及目标漂移与黑名单材质检测（[DriftDetector](app/application/harness/drift_detector.py)）；Sequencing 与 Drift 状态均支持 `hydrate_from_state` / `snapshot_to_state` 跨 Pod 恢复与 LRU 上限保护。
   - **流式 L4 输出脱敏与协议恢复**：[StreamingOutputGuard](app/infrastructure/security/output_guard.py) 在流式回复中实现零首字延迟增量脱敏（拦截密钥、`Bearer` token、数据库连接串及内部工具名，跨 chunk 暂留敏感尾串防止截断泄漏）；`ThrottledChatModel` 在瞬时错误退避期间释放并发槽位；`MODEL_RECOVERY_MODE=bounded` 可识别 `finish_reason=length` 空思考截断并自动注入续写提示。
-- **检索与知识**：版本化 JSONL 商品目录装入内存仓储；embedding → Qdrant → HTTP reranker，两级降级到向量排序或关键词。精确商品/SKU ID 可直接查权威目录；预算等硬约束由代码过滤。品类知识使用 Markdown + 基于 `AsyncQdrantClient` 的 [RAG 原语层](app/infrastructure/rag/components.py)（`KnowledgeBase`）。BM25/RRF Hybrid 与字段加权召回已实现，默认关闭，尚未证明在线收益。
+- **检索与知识**：版本化 JSONL 商品目录按文件指纹缓存模板并装入内存仓储；embedding → Qdrant → HTTP reranker，两级降级到向量排序或倒排索引化关键词 2-gram。精确商品/SKU ID 可直接查权威目录；商品类型正则推理与词项倒排索引均已预编译/缓存，预算等硬约束由代码过滤。品类知识使用 Markdown + 基于 `AsyncQdrantClient` 的 [RAG 原语层](app/infrastructure/rag/components.py)（`KnowledgeBase`）。BM25/RRF Hybrid 与字段加权召回已实现并完成倒排索引优化，默认关闭，尚未证明在线收益。
 - **上下文与记忆**：偏好经模型提炼后与向量原子持久化，通过洋葱中间件在每轮语义召回并注入独立 hint；个人 Skill 常驻元数据，正文按需加载。工具完整证据与模型决策投影分离，支持证据回查、清理和压缩；预算不足时注入规则收口提示并禁用工具调用。Prompt 与工具合同版本绑定会话。
 - **模型配置与计数**：[ModelRegistry](app/infrastructure/model_registry.py) 统一读取内置目录和买家配置；会话选择、每轮执行快照、窗口及思考参数持久化。模型 `count_tokens` 接口委托 [计数适配层](app/infrastructure/model_counting.py)（默认 `langgraph_estimate`），页面圆环与容量检查共用模型身份和计数口径；回退模型独立核验容量并记录消耗。
 - **交易与可靠性**：确认、幂等操作、订单与库存由 SQLite 事务提交；会话 lease/fencing/CAS 防并发旧写，租约失效或异常时安全回滚并失效内存态。队列具备 pending 回收、死信与归档。
@@ -306,8 +311,11 @@ docker compose --env-file .env -f docker/docker-compose.yaml down
 ```bash
 # 基础代码回归；隔离本机 Langfuse 项目，避免把测试 Trace 导出到真实项目
 LANGFUSE_BASE_URL='' LANGFUSE_PUBLIC_KEY='' LANGFUSE_SECRET_KEY='' uv run python -m pytest -q
-# 单独运行企业级 Harness 多 Pod / 护栏 / 上下文优化专项回归
-LANGFUSE_BASE_URL='' LANGFUSE_PUBLIC_KEY='' LANGFUSE_SECRET_KEY='' uv run python -m pytest -q tests/test_enterprise_harness_e2e.py tests/test_harness_optimization.py
+# 单独运行企业级 Harness 多 Pod / 护栏 / 上下文优化 / 确定性工作流专项回归
+LANGFUSE_BASE_URL='' LANGFUSE_PUBLIC_KEY='' LANGFUSE_SECRET_KEY='' uv run python -m pytest -q tests/test_enterprise_harness_e2e.py tests/test_harness_optimization.py tests/test_deterministic_workflows.py
+# 运行 25 项历史缺陷 Hypothesis 属性测试与 21 项 Z3 / 实时形式化不变量严格核查
+uv run python -m pytest -q tests/test_bug_history_properties.py tests/test_bug_history_stateful_properties.py tests/test_invariants_formal.py
+uv run python -m scripts.verify_invariants --strict
 npm --prefix frontend test
 npm --prefix frontend run build
 # 数据及正式评测集结构校验
@@ -327,6 +335,8 @@ make eval-harness HARNESS_RUN_DIR=eval/verification/NEW_HARNESS_SMOKE
 make eval-harness-dev HARNESS_RUN_DIR=eval/verification/NEW_HARNESS_DEV
 # 冻结开发参数后，验证正式留出集及质量、成本、延迟收益门禁
 make eval-harness-release HARNESS_RUN_DIR=eval/verification/NEW_HARNESS_RELEASE
+# 确定性短路径与工作流专项评测（加 --live-baseline 可在真实网关上与 workflow_router=None 做对照）
+uv run python -m scripts.eval.harness workflow-bench --output eval/verification/NEW_WF_BENCH --live-baseline
 ```
 
 除 `eval-harness-contracts` 外，其余档位均会调用外部模型，需可用凭据并产生调用费用。每次使用新输出目录，在生成的 `report.html` 中查看结果，保留原始失败和源码指纹。改造前后须在同模型、同网关、同数据集下对照；不能用单次冒烟或估算 token 下降宣称收益达标。更多档位及对照命令可用 `uv run python -m scripts.eval.harness --help` 查看。
@@ -404,7 +414,7 @@ uv run python -m scripts.eval.run_skill_suite --mode model --profile release --o
 
 ```text
 app/domain/              领域模型与仓储、队列、会话端口
-app/application/         Agent 编排、水合/流式模块、工具、用例、Prompt、Harness
+app/application/         Agent 编排、确定性工作流（workflows/）、水合/流式模块、工具、用例、Prompt、Harness
 app/infrastructure/      模型/检索/存储/工作状态/安全护栏/缓存/队列/观测及版本库
 app/presentation/        FastAPI、AG-UI、买家工作区、自动化、确认与身份接口
 app/composition.py       依赖装配
@@ -416,7 +426,7 @@ configs/models.yaml      当前模型迁移模板、窗口档位与计数默认�
 knowledge/               品类知识及来源清单
 data/catalog-v3.jsonl    当前多语言样例目录；v1/v2 保留为历史评测底座
 其它 data 内容           会话、订单、偏好等运行态数据
-scripts/                 冒烟、评测、坏例导出、版本管理、身份 token 等 CLI
+scripts/                 冒烟、评测、不变量核查（verify_invariants.py）、坏例导出、版本管理等 CLI
 tests/、eval/            后端回归、冻结用例与验收证据
 docker/                  全栈 Compose 配置
 ```
