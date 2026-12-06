@@ -56,10 +56,21 @@ async def test_formal_runner_scores_cross_platform_duplicates_by_canonical_entit
         "relevant_canonical_ids": ["CAN-LAMP"], "template_family": "canonical-entity",
     }]
 
-    aggregate = await run_dataset(CatalogSearchUseCase(repo), repo, cases, top_k=2)
+    class _DuplicateReturningUseCase:
+        async def execute(self, spec):
+            return {
+                "recall_strategy": "stub_duplicate",
+                "hits": [{"product_id": "P-A"}, {"product_id": "P-B"}],
+                "filtered_out": [],
+            }
 
-    assert aggregate.precision == 1.0
-    assert aggregate.canonical_duplicate_rate == 0.5
+    dup_aggregate = await run_dataset(_DuplicateReturningUseCase(), repo, cases, top_k=2)
+    assert dup_aggregate.precision == 1.0
+    assert dup_aggregate.canonical_duplicate_rate == 0.5
+
+    real_aggregate = await run_dataset(CatalogSearchUseCase(repo), repo, cases, top_k=2)
+    assert real_aggregate.precision == 1.0
+    assert real_aggregate.canonical_duplicate_rate == 0.0
 
 
 async def test_formal_runner_keeps_split_and_constraint_dimensions_for_reports():
