@@ -44,16 +44,30 @@ _INTERNAL_TOOLS = (
 
 _URL_STOP_CHARS = r"\s\u4e00-\u9fff，。！？；：、“”‘’（）【】《》\"'`)\]},;<>"
 
-SENSITIVE_PATTERNS: list[str] = [
-    r"shopping_session_id\s*[:=]\s*[\w-]+",
-    r"sk-[a-zA-Z0-9_-]{20,}",
-    r"(?i)\bBearer\s+[A-Za-z0-9._+/=-]{20,}",
-    rf"(?:redis|rediss|mysql|postgres|postgresql)(?:\+[a-z0-9]+)?://[^:\s/@]+:[^@\s/]+@[^{_URL_STOP_CHARS}]+",
-    rf"https?://(?:vllm|reranker|qdrant|redis|opensearch)(?::\d+)?(?:/[^{_URL_STOP_CHARS}]*)?",
-    r"\b(?:" + "|".join(_INTERNAL_TOOLS) + r")\b",
-]
+_TOKEN_CHAR = r"[^\s\u4e00-\u9fff，。！？；：、“”‘’（）【】《》]"
+_SWALLOW_CHAR = r"[^\s\u4e00-\u9fff，。！？；：、“”‘’（）【】《》\"'`)\]},;<>]"
 
-_compiled = [re.compile(pattern) for pattern in SENSITIVE_PATTERNS]
+_SENSITIVE_RULES: tuple[tuple[str, re.Pattern[str] | None], ...] = (
+    (r"shopping_session_id\s*[:=]\s*[\w-]+", re.compile(r"^[\w-]+")),
+    (r"sk-[a-zA-Z0-9_-]{20,}", re.compile(r"^[a-zA-Z0-9_-]+")),
+    (r"(?i)(?<![A-Za-z0-9_])Bearer\s+[A-Za-z0-9._+/=-]{20,}", re.compile(r"^[A-Za-z0-9._+/=-]+")),
+    (
+        rf"(?:redis|rediss|mysql|postgres|postgresql)(?:\+[a-z0-9]+)?://[^:\s/@]*:[^@\s/]+@[^{_URL_STOP_CHARS}]+",
+        re.compile(rf"^{_SWALLOW_CHAR}+"),
+    ),
+    (
+        rf"https?://(?:vllm|reranker|qdrant|redis|opensearch)(?::\d+)?(?:/[^{_URL_STOP_CHARS}]*)?",
+        re.compile(rf"^{_SWALLOW_CHAR}+"),
+    ),
+    (r"(?<![A-Za-z0-9_])(?:" + "|".join(_INTERNAL_TOOLS) + r")(?![A-Za-z0-9_])", None),
+)
+
+SENSITIVE_PATTERNS: list[str] = [pattern for pattern, _ in _SENSITIVE_RULES]
+
+_COMPILED_RULES: tuple[tuple[re.Pattern[str], re.Pattern[str] | None], ...] = tuple(
+    (re.compile(pattern), swallow_re) for pattern, swallow_re in _SENSITIVE_RULES
+)
+_compiled = [pattern for pattern, _ in _COMPILED_RULES]
 
 
 def audit_output(text: str) -> tuple[bool, str]:
@@ -75,9 +89,6 @@ def audit_output(text: str) -> tuple[bool, str]:
     return safe, cleaned
 
 
-_TOKEN_CHAR = r"[^\s\u4e00-\u9fff，。！？；：、“”‘’（）【】《》]"
-_SWALLOW_CHAR = r"[^\s\u4e00-\u9fff，。！？；：、“”‘’（）【】《》\"'`)\]},;<>]"
-
 _HOLD_TAIL_RE = re.compile(
     rf"(?:"
     rf"bearer(?:\s+{_TOKEN_CHAR}*)?"
@@ -88,8 +99,9 @@ _HOLD_TAIL_RE = re.compile(
 )
 
 _SECRET_SCHEME_PREFIX_RE = re.compile(
-    r"(?:^|[\s\"'`({\[:=,;<>])("
+    r"(?:^|[^A-Za-z0-9_])("
     r"bearer\s+"
+    r"|shopping_session_id\s*(?:[:=]\s*)?"
     r"|sk-"
     r"|(?:redis|rediss|mysql|postgres|postgresql)(?:\+[a-z0-9]+)?://"
     r"|https?://(?:vllm|reranker|qdrant|redis|opensearch)"
@@ -97,7 +109,33 @@ _SECRET_SCHEME_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
-_SWALLOW_CONT_RE = re.compile(rf"^{_SWALLOW_CHAR}+")
+_PADDED_SCHEME_ONLY_RE = re.compile(r"^(bearer|shopping_session_id(?:\s*[:=])?)(\s+)$", re.IGNORECASE)
+_BEARER_TOKEN_LEAD_RE = re.compile(r"^[A-Za-z0-9._+/=-]+")
+_SESSION_SEP_LEAD_RE = re.compile(r"^([:=])(\s*)")
+_SESSION_VAL_LEAD_RE = re.compile(r"^[\w-]+")
+
+
+def _trailing_swallow_pattern(tail: str) -> re.Pattern[str] | None:
+    tail_len = len(tail)
+    for pattern, swallow_re in _COMPILED_RULES:
+        if swallow_re is None:
+            continue
+        for match in pattern.finditer(tail):
+            if match.end() == tail_len:
+                return swallow_re
+    return None
+
+
+def _rle_append(runs: list[tuple[str, int]], text: str) -> None:
+    for ch in text:
+        if runs and runs[-1][0] == ch:
+            runs[-1] = (ch, runs[-1][1] + 1)
+        else:
+            runs.append((ch, 1))
+
+
+def _rle_expand(runs: list[tuple[str, int]]) -> str:
+    return "".join(ch * count for ch, count in runs)
 
 
 class StreamingOutputGuard:
@@ -106,56 +144,157 @@ class StreamingOutputGuard:
         self._max_tail = max(32, max_tail)
         self._secret_tail_cap = max(self._max_tail, 1024)
         self._buffer = ""
-        self._swallowing_secret = False
+        self._held_scheme = ""
+        self._held_ws: list[tuple[str, int]] = []
+        self._held_sep = ""
+        self._held_post_ws: list[tuple[str, int]] = []
+        self._held_token = ""
+        self._swallow_re: re.Pattern[str] | None = None
         self.triggered = False
+
+    def _clear_held(self) -> None:
+        self._held_scheme = ""
+        self._held_ws.clear()
+        self._held_sep = ""
+        self._held_post_ws.clear()
+        self._held_token = ""
+
+    def _restore_held_text(self) -> str:
+        text = (
+            f"{self._held_scheme}{_rle_expand(self._held_ws)}"
+            f"{self._held_sep}{_rle_expand(self._held_post_ws)}{self._held_token}"
+        )
+        self._clear_held()
+        return text
+
+    def _audit_fragment(self, text: str) -> str:
+        safe, cleaned = audit_output(text)
+        if not safe:
+            self.triggered = True
+        return cleaned
+
+    def _resolve_held(self, delta: str) -> tuple[str, str]:
+        if not self._held_scheme:
+            return "", delta
+        is_bearer = self._held_scheme.lower() == "bearer"
+        if is_bearer:
+            if not self._held_token:
+                ws_lead = len(delta) - len(delta.lstrip())
+                if ws_lead == len(delta):
+                    _rle_append(self._held_ws, delta)
+                    return "", ""
+                if ws_lead > 0:
+                    _rle_append(self._held_ws, delta[:ws_lead])
+                    delta = delta[ws_lead:]
+            tok = _BEARER_TOKEN_LEAD_RE.match(delta)
+            if tok is not None:
+                self._held_token += tok.group(0)
+                rest = delta[tok.end():]
+                if len(self._held_token) >= 20:
+                    self.triggered = True
+                    self._clear_held()
+                    if not rest:
+                        self._swallow_re = _COMPILED_RULES[2][1]
+                    return REDACTED, rest
+                if not rest:
+                    return "", ""
+                return self._restore_held_text(), rest
+            return self._restore_held_text(), delta
+
+        if not self._held_sep:
+            ws_lead = len(delta) - len(delta.lstrip())
+            if ws_lead == len(delta):
+                _rle_append(self._held_ws, delta)
+                return "", ""
+            if ws_lead > 0:
+                _rle_append(self._held_ws, delta[:ws_lead])
+                delta = delta[ws_lead:]
+            sep = _SESSION_SEP_LEAD_RE.match(delta)
+            if sep is None:
+                return self._restore_held_text(), delta
+            self._held_sep = sep.group(1)
+            if sep.group(2):
+                _rle_append(self._held_post_ws, sep.group(2))
+            delta = delta[sep.end():]
+            if not delta:
+                return "", ""
+
+        ws_lead = len(delta) - len(delta.lstrip())
+        if ws_lead == len(delta):
+            _rle_append(self._held_post_ws, delta)
+            return "", ""
+        if ws_lead > 0:
+            _rle_append(self._held_post_ws, delta[:ws_lead])
+            delta = delta[ws_lead:]
+        val = _SESSION_VAL_LEAD_RE.match(delta)
+        if val is not None:
+            self.triggered = True
+            self._clear_held()
+            rest = delta[val.end():]
+            if not rest:
+                self._swallow_re = _COMPILED_RULES[0][1]
+            return REDACTED, rest
+        return self._restore_held_text(), delta
 
     def feed(self, delta: str) -> str:
         if not delta:
             return ""
         if not self._enabled:
             return delta
-        if self._swallowing_secret:
-            cont = _SWALLOW_CONT_RE.match(delta)
+        if self._swallow_re is not None:
+            cont = self._swallow_re.match(delta)
             if cont is not None:
                 delta = delta[cont.end():]
                 if not delta:
                     return ""
-            self._swallowing_secret = False
+            self._swallow_re = None
+        emitted_held, delta = self._resolve_held(delta)
+        if not delta:
+            return emitted_held
         self._buffer += delta
         match = _HOLD_TAIL_RE.search(self._buffer)
         if match is None:
-            safe, cleaned = audit_output(self._buffer)
-            if not safe:
-                self.triggered = True
+            cleaned = self._audit_fragment(self._buffer)
             self._buffer = ""
-            return cleaned
+            return emitted_held + cleaned
 
         prefix = self._buffer[:match.start()]
         tail = self._buffer[match.start():]
-        out_parts: list[str] = []
+        out_parts: list[str] = [emitted_held] if emitted_held else []
         if prefix:
-            safe, cleaned_prefix = audit_output(prefix)
-            if not safe:
-                self.triggered = True
-            out_parts.append(cleaned_prefix)
+            out_parts.append(self._audit_fragment(prefix))
 
         if len(tail) > self._max_tail:
             safe_tail, cleaned_tail = audit_output(tail)
             if not safe_tail:
                 self.triggered = True
-                self._swallowing_secret = cleaned_tail.endswith(REDACTED)
+                self._swallow_re = _trailing_swallow_pattern(tail) if cleaned_tail.endswith(REDACTED) else None
                 self._buffer = ""
                 out_parts.append(cleaned_tail)
             else:
                 scheme_match = _SECRET_SCHEME_PREFIX_RE.search(tail)
                 scheme_start = scheme_match.start(1) if scheme_match is not None else -1
-                if scheme_start >= 0 and (len(tail) - scheme_start) <= self._secret_tail_cap:
+                scheme_tail = tail[scheme_start:] if scheme_start >= 0 else ""
+                padded = _PADDED_SCHEME_ONLY_RE.fullmatch(scheme_tail) if scheme_start >= 0 else None
+                if padded is not None or (scheme_start >= 0 and len(scheme_tail) <= self._secret_tail_cap):
                     if scheme_start > 0:
-                        safe_head, cleaned_head = audit_output(tail[:scheme_start])
-                        if not safe_head:
-                            self.triggered = True
-                        out_parts.append(cleaned_head)
-                    self._buffer = tail[scheme_start:]
+                        out_parts.append(self._audit_fragment(tail[:scheme_start]))
+                    if padded is not None:
+                        self._clear_held()
+                        raw_scheme = padded.group(1)
+                        if raw_scheme[-1] in (":", "="):
+                            self._held_scheme = raw_scheme[:-1].rstrip()
+                            pre_sep_ws = raw_scheme[len(self._held_scheme):-1]
+                            if pre_sep_ws:
+                                _rle_append(self._held_ws, pre_sep_ws)
+                            self._held_sep = raw_scheme[-1]
+                            _rle_append(self._held_post_ws, padded.group(2))
+                        else:
+                            self._held_scheme = raw_scheme
+                            _rle_append(self._held_ws, padded.group(2))
+                        self._buffer = ""
+                    else:
+                        self._buffer = scheme_tail
                 else:
                     cut = len(tail) - self._max_tail
                     out_parts.append(tail[:cut])
@@ -165,14 +304,13 @@ class StreamingOutputGuard:
         return "".join(out_parts)
 
     def flush(self) -> str:
-        self._swallowing_secret = False
-        if not self._buffer:
-            return ""
+        self._swallow_re = None
         text = self._buffer
         self._buffer = ""
+        if self._held_scheme:
+            text = self._restore_held_text() + text
+        if not text:
+            return ""
         if not self._enabled:
             return text
-        safe, cleaned = audit_output(text)
-        if not safe:
-            self.triggered = True
-        return cleaned
+        return self._audit_fragment(text)

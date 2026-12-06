@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 SUPPORTED_CURRENCIES = ("USD", "EUR", "GBP", "JPY", "CNY", "HKD", "AUD", "CAD", "SGD")
 
@@ -16,16 +17,20 @@ class Money:
     amount_in_minor_units: int
     currency: str
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.amount_in_minor_units, int) or isinstance(self.amount_in_minor_units, bool) or self.amount_in_minor_units < 0:
+            raise ValueError(f"Money.amount_in_minor_units 必须是非负整数，实际={self.amount_in_minor_units}")
+        if self.currency not in SUPPORTED_CURRENCIES:
+            raise ValueError(f"Money.currency 不受支持：{self.currency}")
+
     @staticmethod
     def of(amount: int, currency: str) -> "Money":
-        if not isinstance(amount, int) or isinstance(amount, bool) or amount < 0:
-            raise ValueError(f"Money.amount_in_minor_units 必须是非负整数，实际={amount}")
-        if currency not in SUPPORTED_CURRENCIES:
-            raise ValueError(f"Money.currency 不受支持：{currency}")
         return Money(amount, currency)
 
     @staticmethod
     def from_major_units(major: float, currency: str) -> "Money":
+        if isinstance(major, bool) or not isinstance(major, (int, float)) or not math.isfinite(major) or major < 0:
+            raise ValueError(f"Money.major 必须是非负有限数值，实际={major}")
         # 简化处理：所有支持币种均按 100 倍换算（JPY 实际为 1，demo 暂统一）
         return Money.of(round(major * 100), currency)
 

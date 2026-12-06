@@ -106,6 +106,12 @@ class DriftDetector:
     max_sessions: int = 2048
     _traces: OrderedDict[str, _SessionTrace] = field(default_factory=OrderedDict)
 
+    def __post_init__(self) -> None:
+        if self.check_interval <= 0:
+            raise ValueError(f"check_interval 必须 > 0，实际={self.check_interval}")
+        if self.max_sessions <= 0:
+            raise ValueError(f"max_sessions 必须 > 0，实际={self.max_sessions}")
+
     def _trace(self, session_id: str, *, create: bool = True) -> Optional[_SessionTrace]:
         trace = self._traces.get(session_id)
         if trace is not None:
@@ -272,6 +278,9 @@ class DriftDetector:
             return
         payload = self.export_session(session_id)
         if payload is None:
+            harness_state = middle.get("globex_harness")
+            if isinstance(harness_state, dict):
+                harness_state.pop("drift_trace", None)
             return
         harness_state = middle.setdefault("globex_harness", {})
         if isinstance(harness_state, dict):

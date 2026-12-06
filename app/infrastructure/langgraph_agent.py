@@ -526,7 +526,7 @@ class LangGraphAgent:
     async def _check_permission(self, tool_call: ToolCallBlock, tool_input: dict[str, Any]) -> PermissionDecision:
         async def _default_check(**_kwargs: Any) -> PermissionDecision:
             perm_ctx = self.state.permission_context
-            if perm_ctx.deny_rules.get(tool_call.name):
+            if any(r.behavior == PermissionBehavior.DENY for r in perm_ctx.deny_rules.get(tool_call.name, ())):
                 return PermissionDecision(
                     behavior=PermissionBehavior.DENY,
                     message=f"策略禁止执行工具 {tool_call.name}",
@@ -538,7 +538,7 @@ class LangGraphAgent:
             target = self.toolkit.get_tool(tool_call.name)
             if target is not None and getattr(target, "is_read_only", False):
                 return PermissionDecision(behavior=PermissionBehavior.ALLOW)
-            if perm_ctx.allow_rules.get(tool_call.name):
+            if any(r.behavior == PermissionBehavior.ALLOW for r in perm_ctx.allow_rules.get(tool_call.name, ())):
                 return PermissionDecision(behavior=PermissionBehavior.ALLOW)
             return PermissionDecision(
                 behavior=PermissionBehavior.ASK,

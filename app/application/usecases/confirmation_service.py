@@ -170,7 +170,7 @@ class ConfirmationService:
             "pending_confirmations": [{
                 "action": item["action"], "expired": item["expired"],
                 "items": [{"product_id": line["product_id"], "sku_id": line["sku_id"], "quantity": line["quantity"]}
-                          for line in item["payload"]["items"]],
+                          for line in (item["payload"].get("items") or [])],
                 "order_id": item["payload"].get("order_id"),
             } for item in confirmations if item["status"] == "pending" and not item["expired"]],
             "orders": [{key: order.get(key) for key in (

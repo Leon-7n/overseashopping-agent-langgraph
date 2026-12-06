@@ -103,6 +103,10 @@ class SequencingTracker:
     max_sessions: int = 2048
     _called: OrderedDict[str, list[str]] = field(default_factory=OrderedDict)
 
+    def __post_init__(self) -> None:
+        if self.max_sessions <= 0:
+            raise ValueError(f"max_sessions 必须 > 0，实际={self.max_sessions}")
+
     def record(self, session_id: str, tool_name: str) -> None:
         bucket = self._called.get(session_id)
         if bucket is None:
@@ -142,13 +146,10 @@ class SequencingTracker:
         existing = [] if replace else list(self._called.get(session_id, ()))
         merged = list(dict.fromkeys([*derived, *existing]))
         if merged or replace:
-            if merged:
-                self._called[session_id] = merged
-                self._called.move_to_end(session_id)
-                while len(self._called) > self.max_sessions:
-                    self._called.popitem(last=False)
-            else:
-                self._called.pop(session_id, None)
+            self._called[session_id] = merged
+            self._called.move_to_end(session_id)
+            while len(self._called) > self.max_sessions:
+                self._called.popitem(last=False)
         return merged
 
     def snapshot_to_state(self, session_id: str, state: Any) -> None:
@@ -157,6 +158,9 @@ class SequencingTracker:
             return
         called = self.export_session(session_id)
         if not called:
+            harness_state = middle.get("globex_harness")
+            if isinstance(harness_state, dict):
+                harness_state.pop("sequencing_called", None)
             return
         harness_state = middle.setdefault("globex_harness", {})
         if isinstance(harness_state, dict):
@@ -172,13 +176,14 @@ class SequencingTracker:
         if not prerequisites:
             return outcome
 
-        history = self._called.get(session_id, [])
+        history = self._called.get(session_id)
+        if history is not None:
+            self._called.move_to_end(session_id)
         for prereq in prerequisites:
-            if prereq in history:
+            if history and prereq in history:
                 continue
 
-            if tool_name in HARD_REJECT_TOOLS and history:
-                # 有观测证据（本会话调过工具）却没检索过 → 硬拒，钱不能错扣
+            if tool_name in HARD_REJECT_TOOLS and history is not None:
                 outcome.reject_reason = (
                     f"{tool_name} 需要先执行 {prereq}：本会话尚未检索过商品，"
                     f"请先确认买家要买的具体商品再下单。"

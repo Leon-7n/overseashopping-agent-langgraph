@@ -78,6 +78,7 @@ class ProductCandidateProjection:
     def __init__(self, raw_query: str):
         self.identifiers = list(dict.fromkeys(_IDENTIFIER.findall(raw_query.upper())))
         self._product_order = list(dict.fromkeys(identifier.split("-S", 1)[0] for identifier in self.identifiers))
+        self._has_specific_sku = any("-S" in identifier for identifier in self.identifiers)
         self._merge_exact = len(self._product_order) > 1
         self._cards: dict[str, dict] = {}
         self._references: dict[str, list[str]] = {}
@@ -101,7 +102,7 @@ class ProductCandidateProjection:
         specific = [identifier for identifier in identifiers if "-S" in identifier]
         # 指定 SKU 时不能把同商品默认 SKU 的价格和图片口径冒充为请求的规格。
         if specific:
-            selected = card.get("default_sku_id", "").upper()
+            selected = str(card.get("default_sku_id") or "").upper()
             return self.identifiers.index(selected) if selected in specific else None
         return self.identifiers.index(product) if product in identifiers else None
 
@@ -117,6 +118,11 @@ class ProductCandidateProjection:
         result.pop("tool", None)
         refs = [ref for ref in [payload.get("result_ref"), *payload.get("result_refs", [])] if isinstance(ref, str) and ref]
         self._evict_filtered_out(payload)
+        if not self._merge_exact and self._has_specific_sku and payload.get("recall_strategy") == "exact_id_lookup":
+            hits = [card for card in hits if self._rank(card) is not None]
+            result["hits"] = copy.deepcopy(hits)
+            result["hit_count"] = len(hits)
+            result["total_candidates"] = len(hits)
         for card in hits:
             product = card["product_id"].upper()
             self._verified_pool[product] = copy.deepcopy(card)

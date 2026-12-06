@@ -100,6 +100,14 @@ class LoopDetector:
     _no_progress_streaks: OrderedDict[str, dict[tuple[str, str], tuple[str, int]]] = field(default_factory=OrderedDict)
     _empty_streaks: OrderedDict[str, dict[str, int]] = field(default_factory=OrderedDict)
 
+    def __post_init__(self) -> None:
+        if self.repeat_threshold < 1:
+            raise ValueError(f"repeat_threshold 必须 >= 1，实际={self.repeat_threshold}")
+        if self.hard_limit < 0 or (self.hard_limit > 0 and self.hard_limit < self.repeat_threshold):
+            raise ValueError(f"hard_limit 必须为 0 或 >= repeat_threshold({self.repeat_threshold})，实际={self.hard_limit}")
+        if self.window < 1 or self.max_sessions < 1:
+            raise ValueError("window 与 max_sessions 必须 >= 1")
+
     def _evict_if_needed(self, store: OrderedDict) -> None:
         while len(store) > self.max_sessions:
             store.popitem(last=False)
@@ -144,9 +152,7 @@ class LoopDetector:
             streak_count = 1
         per_session[streak_key] = (result_key, streak_count)
 
-        if streak_count >= self.repeat_threshold:
-            return PROGRESS_HINT.format(tool=tool_name, count=streak_count)
-
+        empty_hint: Optional[str] = None
         if tool_name in _EMPTY_STREAK_TOOLS and not arguments.get("offset"):
             streaks = self._empty_streaks.setdefault(session_id, {})
             self._empty_streaks.move_to_end(session_id)
@@ -154,10 +160,14 @@ class LoopDetector:
             if state == 'success' and _is_empty_search_result(result):
                 streaks[tool_name] = streaks.get(tool_name, 0) + 1
                 if self.empty_streak_limit > 0 and streaks[tool_name] >= self.empty_streak_limit:
-                    return EMPTY_STREAK_HINT.format(tool=tool_name, count=streaks[tool_name])
+                    empty_hint = EMPTY_STREAK_HINT.format(tool=tool_name, count=streaks[tool_name])
             else:
                 streaks[tool_name] = 0
-        return None
+
+        if streak_count >= self.repeat_threshold:
+            return PROGRESS_HINT.format(tool=tool_name, count=streak_count)
+
+        return empty_hint
 
     def _bucket(self, session_id: str) -> Deque[str]:
         bucket = self._calls.get(session_id)

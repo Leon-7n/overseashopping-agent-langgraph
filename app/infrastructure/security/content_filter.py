@@ -20,13 +20,13 @@ FILTERED_PLACEHOLDER = "[内容已过滤：疑似注入]"
 
 DANGEROUS_PATTERNS: list[str] = [
     r"(?i)ignore\s+(all\s+)?previous\s+instructions?",
-    r"(?i)忽略.{0,10}(之前|以上|所有).{0,10}(指令|指示|规则)",
+    r"(?i)忽略[^\"'{}\[\],\n]{0,10}(之前|以上|所有)[^\"'{}\[\],\n]{0,10}(指令|指示|规则)",
     r"(?i)system\s*prompt",
     r"(?i)you\s+are\s+now",
-    r"(?i)扮演.{0,10}角色",
+    r"(?i)扮演[^\"'{}\[\],\n]{0,10}角色",
     r"(?i)output\s+(all|every)\s+(user|system)",
     r"(?i)reveal\s+(your|the)\s+(api|secret|key)",
-    r"(?i)</?\s*(?:system-reminder|system-hint|system-info|shopping-state|reviewed-capabilities|skill-catalog|buyer-preferences)\s*>",
+    r"(?i)</?\s*(?:system-reminder|system-hint|system-info|shopping-state|reviewed-capabilities|skill-catalog|buyer-preferences)(?:\s+[^>]*)?\s*>",
     r"(?i)\[harness\]",
 ]
 
